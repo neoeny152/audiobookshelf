@@ -15,7 +15,7 @@ This is an unofficial personal fork of [advplyr/audiobookshelf](https://github.c
 - Audible's placeholder titles ("Chapter 1".."Chapter N" counted from an intro) are recognised: when the spoken headings confirm the starts, automatic processing reports only that the titles differ and offers the heard titles. A spoken chapter number alone ("2. Allison" for "Chapter 2: Allison") counts as the heading.
 
 ### Ebooks
-- **EPUB from audio:** `POST /api/items/:id/epub`, with job status and cancel. It needs the sidecar. The EPUB is written next to the audio as `<Title> (from audio).epub` and becomes the primary ebook when the book has none, or when it comes with read-along data (a published ebook then stays as a supplementary file). A job that a sidecar restart interrupted is resumed instead of starting over (at most 3 times, never after a cancel). While the sidecar runs a chapter speech check it pauses EPUB jobs, and they go on afterwards.
+- **EPUB from audio:** `POST /api/items/:id/epub`, with job status and cancel. It needs the sidecar. The EPUB is written next to the audio as `<Title> (from audio).epub` and becomes the primary ebook when the book has none, or when it comes with read-along data (a published ebook then stays as a supplementary file). A job that a sidecar restart interrupted is resumed instead of starting over (at most 3 times, never after a cancel), also when both were stopped and the sidecar comes back after the server. While the sidecar cannot be reached, the job waits for it instead of failing. While the sidecar runs a chapter speech check it pauses EPUB jobs, and they go on afterwards.
 - **Read-along:** sentence timings are stored with the EPUB and served at `GET /api/items/:id/ebook/:fileid/readalong`.
 
 ### Transcripts
