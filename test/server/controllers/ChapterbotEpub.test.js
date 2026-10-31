@@ -74,7 +74,9 @@ async function startSidecar() {
     readAlong: READ_ALONG,
     /** when set, GET result waits until sidecar.releaseResult() */
     holdResult: false,
-    releaseResult: null
+    releaseResult: null,
+    /** when set, every request gets its connection dropped (chapterbot stopped or unreachable) */
+    down: false
   }
   const server = http.createServer((req, res) => {
     const chunks = []
@@ -82,6 +84,7 @@ async function startSidecar() {
     req.on('end', () => {
       const text = Buffer.concat(chunks).toString('utf8')
       sidecar.requests.push({ method: req.method, url: req.url, auth: req.headers.authorization, body: text ? JSON.parse(text) : null })
+      if (sidecar.down) return req.socket.destroy()
       const json = (status, body) => {
         res.writeHead(status, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify(body))
@@ -1020,6 +1023,28 @@ describe('Chapterbot EPUB endpoints', () => {
       await ChapterbotEpubManager.refresh(record())
       expect(resumes()).to.equal(3)
       expect(record().status).to.equal('failed')
+    })
+
+    it('waits for chapterbot while it cannot be reached, backing off, and goes on when it is back', async () => {
+      await ChapterbotEpubManager.init({ persistPath })
+      expect((await call('startEpubJob')).statusCode).to.equal(202)
+      const record = ChapterbotEpubManager.getRecord(bookItemId)
+      clearTimeout(record.timer)
+      const pollMs = ChapterbotEpubManager.pollMs
+      sidecar.down = true
+      // far past the old limit of 40 failed polls
+      for (let i = 0; i < 45; i++) await ChapterbotEpubManager.refresh(record)
+      expect(record).to.include({ status: 'queued', stage: 'unreachable', pollFailures: 45 })
+      expect(ChapterbotEpubManager.pollDelay(record)).to.equal(Math.max(pollMs, ChapterbotEpubManager.maxBackoffMs))
+      expect(SocketAuthority.emitter.getCalls().filter((c) => c.args[0] === 'chapterbot_epub_updated' && c.args[1].stage === 'unreachable')).to.have.length(1)
+      await ChapterbotEpubManager.persistChain
+      expect(JSON.parse(fs.readFileSync(persistPath, 'utf8'))[0]).to.not.have.property('status')
+
+      sidecar.down = false
+      sidecar.state = { ...sidecar.state, status: 'running', stage: 'transcribing', chaptersDone: 2 }
+      await ChapterbotEpubManager.refresh(record)
+      expect(record).to.include({ status: 'running', stage: 'transcribing', chaptersDone: 2, pollFailures: 0 })
+      expect(ChapterbotEpubManager.pollDelay(record)).to.equal(pollMs)
     })
 
     it('adopts again on boot a job that failed only because chapterbot went away', async () => {

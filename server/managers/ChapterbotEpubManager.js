@@ -29,6 +29,8 @@ const { writeJsonAtomic, readJson } = require('../utils/autoPipeline/store')
  * adopted again too, see mayStillResume). An entry that cannot be adopted for a passing reason
  * (chapterbot not configured at boot, a database error) stays in the file for the next boot.
  * A job started by a build without this file (before the fork's persistence) cannot be recovered: start it again.
+ * While chapterbot cannot be reached a job waits (stage 'unreachable', polls back off); only chapterbot ends it, by
+ * no longer knowing it or by reporting a status that cannot be resumed.
  *
  * Progress is broadcast as chapterbot_epub_updated (the toJSON record) to every connected user who can access the
  * item, on start, on every poll that changes it and at the end, so anyone who opens the book sees the job (GET
@@ -39,8 +41,11 @@ const { writeJsonAtomic, readJson } = require('../utils/autoPipeline/store')
 const ACTIVE = new Set(['starting', 'queued', 'running', 'downloading'])
 const FINISHED = new Set(['done', 'failed', 'cancelled'])
 const POLL_MS = 15000
-/** Give up following a job after this many failed status polls in a row (about 10 minutes at POLL_MS) */
-const MAX_POLL_FAILURES = 40
+/** While chapterbot cannot be reached the poll interval doubles, up to this */
+const MAX_BACKOFF_MS = 5 * 60000
+/** record.stage while chapterbot cannot be reached: the job waits for it, it is not failed */
+const UNREACHABLE = 'unreachable'
+/** the error of a job that earlier builds failed after 10 minutes without an answer from chapterbot */
 const LOST_CONTACT = 'Lost contact with chapterbot'
 /** A job a chapterbot restart interrupted is resumed (its transcript goes on) at most this many times */
 const MAX_RESTART_RESUMES = 3
@@ -89,6 +94,7 @@ class ChapterbotEpubManager extends EventEmitter {
     this.jobs = new Map()
     this.client = chapterbotClient
     this.pollMs = POLL_MS
+    this.maxBackoffMs = MAX_BACKOFF_MS
     /** @type {(libraryItemId: string) => Promise<*>} */
     this.scanItem = (libraryItemId) => require('../scanner/LibraryItemScanner').scanLibraryItem(libraryItemId)
     /** @type {string|null} where downloads are staged before the copy into the library (default: MetadataPath/cache/chapterbot) */
@@ -136,7 +142,7 @@ class ChapterbotEpubManager extends EventEmitter {
   }
 
   /**
-   * A job that failed only because chapterbot went away (it stopped under the job, or stayed unreachable) may still
+   * A job that failed only because chapterbot went away (it stopped under the job, or an earlier build lost contact) may still
    * be resumable there, e.g. when both containers were stopped and chapterbot came back after this server: it is
    * adopted again on boot rather than kept as finished. The first poll resumes it, or fails it for good.
    *
@@ -419,8 +425,13 @@ class ChapterbotEpubManager extends EventEmitter {
       this.refresh(record)
         .catch((error) => Logger.error(`[ChapterbotEpubManager] Following EPUB job ${record.jobId} failed`, error))
         .finally(() => this.schedule(record))
-    }, this.pollMs)
+    }, this.pollDelay(record))
     if (record.timer.unref) record.timer.unref()
+  }
+
+  /** pollMs, doubled for every failed poll in a row up to maxBackoffMs */
+  pollDelay(record) {
+    return Math.min(this.pollMs * 2 ** record.pollFailures, Math.max(this.pollMs, this.maxBackoffMs))
   }
 
   /**
@@ -447,9 +458,14 @@ class ChapterbotEpubManager extends EventEmitter {
     } catch (error) {
       record.lastPolledAt = this.now()
       if (error.status === 404) return this.fail(record, 'The job no longer exists on chapterbot')
+      // chapterbot is stopped, restarting or unreachable: the job waits for it (polls back off), only chapterbot
+      // itself can end it (404 above, or a status that is not resumable)
       record.pollFailures++
-      Logger.warn(`[ChapterbotEpubManager] Polling EPUB job ${record.jobId} failed (${record.pollFailures}): ${error.message}`)
-      if (record.pollFailures >= MAX_POLL_FAILURES) return this.fail(record, LOST_CONTACT)
+      Logger.warn(`[ChapterbotEpubManager] Polling EPUB job ${record.jobId} failed (${record.pollFailures}), trying again in ${Math.round(this.pollDelay(record) / 1000)} s: ${error.message}`)
+      if (record.stage !== UNREACHABLE) {
+        record.stage = UNREACHABLE
+        this.broadcast(record)
+      }
       return
     }
     record.lastPolledAt = this.now()
