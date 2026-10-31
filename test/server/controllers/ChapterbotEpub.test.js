@@ -76,7 +76,12 @@ async function startSidecar() {
     holdResult: false,
     releaseResult: null,
     /** when set, every request gets its connection dropped (chapterbot stopped or unreachable) */
-    down: false
+    down: false,
+    /** when set, GET result has its connection dropped (chapterbot stopped mid-download) */
+    dropResult: false,
+    /** answer of GET job / POST resume other than 200 / 202 */
+    getStatus: 200,
+    resumeStatus: 202
   }
   const server = http.createServer((req, res) => {
     const chunks = []
@@ -93,8 +98,12 @@ async function startSidecar() {
         if (sidecar.createStatus !== 202) return json(sidecar.createStatus, { detail: { code: 'busy', message: 'too many jobs' } })
         return json(202, { jobId: JOB_ID, status: 'queued' })
       }
-      if (req.method === 'GET' && req.url === `/v1/jobs/${JOB_ID}`) return json(200, { id: JOB_ID, kind: 'epub', ...sidecar.state })
+      if (req.method === 'GET' && req.url === `/v1/jobs/${JOB_ID}`) {
+        if (sidecar.getStatus !== 200) return json(sidecar.getStatus, { detail: { code: 'unauthorized', message: 'bad token' } })
+        return json(200, { id: JOB_ID, kind: 'epub', ...sidecar.state })
+      }
       if (req.method === 'GET' && req.url === `/v1/jobs/${JOB_ID}/result`) {
+        if (sidecar.dropResult) return req.socket.destroy()
         const send = () => {
           res.writeHead(200, { 'Content-Type': 'application/epub+zip' })
           res.end(EPUB_BYTES)
@@ -112,6 +121,7 @@ async function startSidecar() {
         return json(200, sidecar.readAlong)
       }
       if (req.method === 'POST' && req.url === `/v1/jobs/${JOB_ID}/resume`) {
+        if (sidecar.resumeStatus !== 202) return json(sidecar.resumeStatus, { detail: { code: 'busy', message: 'queue full' } })
         sidecar.state = { ...sidecar.state, status: 'queued', error: null, resumable: false }
         return json(202, { id: JOB_ID, kind: 'epub', ...sidecar.state })
       }
@@ -1052,20 +1062,81 @@ describe('Chapterbot EPUB endpoints', () => {
       expect((await call('startEpubJob')).statusCode).to.equal(202)
       const record = ChapterbotEpubManager.getRecord(bookItemId)
       clearTimeout(record.timer)
-      for (let done = 1; done <= 5; done++) {
+      for (let done = 1; done <= 9; done += 2) {
         sidecar.state = { ...sidecar.state, status: 'failed', error: 'interrupted by a service restart', resumable: true, chaptersDone: done }
         await ChapterbotEpubManager.refresh(record)
         expect(record).to.include({ status: 'queued', restartResumes: 1, resumeChapters: done })
-        // the same chapter again is no progress
+        // the same chapter again, or the next one (a killed chapterbot may have saved its count one chapter late),
+        // is no progress
         sidecar.state = { ...sidecar.state, status: 'running' }
         await ChapterbotEpubManager.refresh(record)
         expect(record.restartResumes).to.equal(1)
         sidecar.state = { ...sidecar.state, chaptersDone: done + 1 }
         await ChapterbotEpubManager.refresh(record)
+        expect(record.restartResumes).to.equal(1)
+        sidecar.state = { ...sidecar.state, chaptersDone: done + 2 }
+        await ChapterbotEpubManager.refresh(record)
         expect(record).to.include({ status: 'running', restartResumes: 0, resumeChapters: null })
       }
       await ChapterbotEpubManager.persistChain
       expect(JSON.parse(fs.readFileSync(persistPath, 'utf8'))[0]).to.include({ restartResumes: 0 }).and.not.have.property('resumeChapters')
+    })
+
+    it('clears the unreachable label once chapterbot answers, even while it is too busy to resume the job', async () => {
+      await ChapterbotEpubManager.init({ persistPath })
+      expect((await call('startEpubJob')).statusCode).to.equal(202)
+      const record = ChapterbotEpubManager.getRecord(bookItemId)
+      clearTimeout(record.timer)
+      sidecar.down = true
+      await ChapterbotEpubManager.refresh(record)
+      expect(record.stage).to.equal('unreachable')
+
+      sidecar.down = false
+      sidecar.state = { ...sidecar.state, status: 'failed', stage: 'interrupted', error: 'interrupted by service shutdown', resumable: true }
+      sidecar.resumeStatus = 429
+      await ChapterbotEpubManager.refresh(record)
+      expect(record).to.include({ status: 'queued', stage: 'interrupted', restartResumes: 0 })
+      expect(SocketAuthority.emitter.lastCall.args[1].stage).to.equal('interrupted')
+
+      // chapterbot no longer has it: that is an answer, the job fails
+      sidecar.resumeStatus = 404
+      await ChapterbotEpubManager.refresh(record)
+      expect(record).to.include({ status: 'failed', error: 'The job no longer exists on chapterbot' })
+    })
+
+    it('fails the job with a clear error when chapterbot refuses the status request (4xx)', async () => {
+      await ChapterbotEpubManager.init({ persistPath })
+      expect((await call('startEpubJob')).statusCode).to.equal(202)
+      const record = ChapterbotEpubManager.getRecord(bookItemId)
+      clearTimeout(record.timer)
+      sidecar.getStatus = 503
+      await ChapterbotEpubManager.refresh(record)
+      expect(record).to.include({ status: 'queued', stage: 'unreachable' })
+      sidecar.getStatus = 401
+      await ChapterbotEpubManager.refresh(record)
+      expect(record.status).to.equal('failed')
+      expect(record.error).to.match(/^Chapterbot refused the job status: .*returned 401/)
+    })
+
+    it('downloads the EPUB again when chapterbot went away mid-download', async () => {
+      await ChapterbotEpubManager.init({ persistPath })
+      const ended = []
+      ChapterbotEpubManager.on('ended', (job) => ended.push(job))
+      expect((await call('startEpubJob')).statusCode).to.equal(202)
+      const record = ChapterbotEpubManager.getRecord(bookItemId)
+      clearTimeout(record.timer)
+      sidecar.state = { ...sidecar.state, status: 'done', stage: 'done', progress: 1 }
+      sidecar.dropResult = true
+      await ChapterbotEpubManager.refresh(record)
+      await record.finishing
+      expect(record).to.include({ status: 'running', stage: 'unreachable' })
+      expect(ended).to.have.length(0)
+      expect(fs.readdirSync(itemDir)).to.deep.equal([])
+
+      sidecar.dropResult = false
+      await until(() => ended.length === 1)
+      expect(ended[0]).to.include({ status: 'done', fileName: 'Black Ice (from audio).epub' })
+      expect(fs.readdirSync(itemDir)).to.deep.equal(['Black Ice (from audio).epub'])
     })
 
     it('a cancel while chapterbot cannot be reached is sent when it answers, and the job is never resumed', async () => {
@@ -1129,12 +1200,13 @@ describe('Chapterbot EPUB endpoints', () => {
       }
     })
 
-    it('keeps a job that failed on its own, or ran out of resumes, as finished on boot', async () => {
+    it('keeps a job that failed on its own, ran out of resumes or was being cancelled, as finished on boot', async () => {
       fs.mkdirSync(Path.dirname(persistPath), { recursive: true })
       const failed = { libraryItemId: bookItemId, jobId: JOB_ID, origin: 'user', userId: 'user-1', createdAt: 1, status: 'failed', finishedAt: Date.now() }
       for (const entry of [
         { ...failed, error: 'Chapterbot: AudioError: decode failed' },
-        { ...failed, error: 'Chapterbot: interrupted by service shutdown', restartResumes: 3 }
+        { ...failed, error: 'Chapterbot: interrupted by service shutdown', restartResumes: 3 },
+        { ...failed, error: 'Chapterbot: interrupted by service shutdown', cancelRequested: true }
       ]) {
         fs.writeFileSync(persistPath, JSON.stringify([entry]))
         const restarted = freshManager()
@@ -1154,7 +1226,7 @@ describe('Chapterbot EPUB endpoints', () => {
       ChapterbotEpubManager.getRecord(bookItemId).cancelRequested = true
       sidecar.state = { ...sidecar.state, status: 'failed', error: 'interrupted by a service restart', resumable: true }
       await ChapterbotEpubManager.refresh(ChapterbotEpubManager.getRecord(bookItemId))
-      expect(ChapterbotEpubManager.getRecord(bookItemId).status).to.equal('failed')
+      expect(ChapterbotEpubManager.getRecord(bookItemId).status).to.equal('cancelled')
 
       ChapterbotEpubManager.reset()
       await ChapterbotEpubManager.init({ persistPath })

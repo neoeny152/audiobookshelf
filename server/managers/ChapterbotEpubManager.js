@@ -82,6 +82,17 @@ function xmlText(value, max) {
   return text.length > max ? text.slice(0, max) : text
 }
 
+/**
+ * Chapterbot did not answer (refused, cut off, timed out) or answered 5xx (restarting, or a proxy in front of it):
+ * a job waits for it. Any other error is an answer, and ends the job.
+ *
+ * @param {Error} error - from chapterbotClient
+ * @returns {boolean}
+ */
+function isUnreachable(error) {
+  return error?.code === 'unreachable' || error?.code === 'timeout' || error?.status >= 500
+}
+
 const JOB_ID_RE = /^[A-Za-z0-9_-]{1,128}$/
 const ORIGINS = new Set(['user', 'pipeline'])
 /** what the placed EPUB became (job.ebookRole) */
@@ -150,7 +161,7 @@ class ChapterbotEpubManager extends EventEmitter {
    * @returns {boolean}
    */
   mayStillResume(entry) {
-    if (entry.status !== 'failed' || typeof entry.error !== 'string') return false
+    if (entry.status !== 'failed' || typeof entry.error !== 'string' || entry.cancelRequested === true) return false
     if (Number.isInteger(entry.restartResumes) && entry.restartResumes >= MAX_RESTART_RESUMES) return false
     return entry.error === LOST_CONTACT || entry.error.startsWith('Chapterbot: interrupted')
   }
@@ -219,7 +230,7 @@ class ChapterbotEpubManager extends EventEmitter {
       restartResumes: Number.isInteger(entry.restartResumes) ? entry.restartResumes : 0,
       resumeChapters: Number.isInteger(entry.resumeChapters) ? entry.resumeChapters : null,
       cancelPending: entry.cancelPending === true,
-      cancelRequested: entry.cancelPending === true,
+      cancelRequested: entry.cancelRequested === true || entry.cancelPending === true,
       // the sidecar says where the job is on the first poll (a 404 marks it failed)
       status: 'queued'
     })
@@ -244,6 +255,7 @@ class ChapterbotEpubManager extends EventEmitter {
       if (!r.jobId) continue
       const base = { libraryItemId: r.libraryItemId, jobId: r.jobId, origin: r.origin, userId: r.userId, createdAt: r.createdAt, restartResumes: r.restartResumes }
       if (Number.isInteger(r.resumeChapters)) base.resumeChapters = r.resumeChapters
+      if (r.cancelRequested) base.cancelRequested = true
       if (r.cancelPending) base.cancelPending = true
       if (ACTIVE.has(r.status)) entries.push(base)
       else if (FINISHED.has(r.status) && r.finishedAt && now - r.finishedAt <= FINISHED_TTL_MS) {
@@ -467,8 +479,9 @@ class ChapterbotEpubManager extends EventEmitter {
     } catch (error) {
       record.lastPolledAt = this.now()
       if (error.status === 404) return record.cancelRequested ? this.cancelled(record) : this.fail(record, 'The job no longer exists on chapterbot')
+      if (!isUnreachable(error)) return this.fail(record, `Chapterbot refused the job status: ${error.message.slice(0, 300)}`)
       // chapterbot is stopped, restarting or unreachable: the job waits for it (polls back off), only chapterbot
-      // itself can end it (404 above, or a status that is not resumable)
+      // itself can end it (an answer above, or a status that is not resumable)
       record.pollFailures++
       Logger.warn(`[ChapterbotEpubManager] Polling EPUB job ${record.jobId} failed (${record.pollFailures}), trying again in ${Math.round(this.pollDelay(record) / 1000)} s: ${error.message}`)
       if (record.stage !== UNREACHABLE) {
@@ -479,6 +492,11 @@ class ChapterbotEpubManager extends EventEmitter {
     }
     record.lastPolledAt = this.now()
     if (!['queued', 'running'].includes(record.status)) return // cancelled meanwhile
+    if (record.stage === UNREACHABLE) {
+      // chapterbot answers again (the early returns below would otherwise keep the label)
+      record.stage = typeof state.stage === 'string' ? state.stage.slice(0, 64) : null
+      this.broadcast(record)
+    }
     if (record.cancelPending) {
       // the user cancelled while chapterbot could not be reached
       let answer
@@ -497,7 +515,8 @@ class ChapterbotEpubManager extends EventEmitter {
     }
     // chapterbot restarted under the job: put it back in its queue rather than lose hours of transcription
     const interrupted = state.status === 'failed' && state.resumable === true && /^interrupted/.test(state.error || '')
-    if (interrupted && !record.cancelRequested && record.restartResumes < MAX_RESTART_RESUMES) {
+    if (interrupted && record.cancelRequested) return this.cancelled(record)
+    if (interrupted && record.restartResumes < MAX_RESTART_RESUMES) {
       try {
         const chaptersDone = Number.isInteger(state.chaptersDone) ? state.chaptersDone : record.chaptersDone
         state = await this.client.resumeJob(record.jobId)
@@ -507,8 +526,9 @@ class ChapterbotEpubManager extends EventEmitter {
         Logger.info(`[ChapterbotEpubManager] Resumed EPUB job ${record.jobId} after a chapterbot restart`)
       } catch (error) {
         Logger.warn(`[ChapterbotEpubManager] Resuming EPUB job ${record.jobId} failed: ${error.message}`)
-        // busy or unreachable: the next poll tries again; a job that cannot be resumed fails below
-        if (error.status !== 404 && error.status !== 409) return
+        if (error.status === 404) return this.fail(record, 'The job no longer exists on chapterbot')
+        // busy, unreachable, or its state changed since the poll (409): the next poll looks again
+        return
       }
       if (!['queued', 'running'].includes(record.status)) return
     }
@@ -516,8 +536,9 @@ class ChapterbotEpubManager extends EventEmitter {
     const before = this.progressKey(record)
     try {
       this.applyState(record, state)
-      // a resumed job that got further is not stuck in a crash loop: later restarts get their full resumes again
-      if (record.restartResumes && Number.isInteger(record.resumeChapters) && record.chaptersDone > record.resumeChapters) {
+      // a resumed job that got further is not stuck in a crash loop: later restarts get their full resumes again.
+      // A full chapter past the next one: after a kill, chapterbot's saved count may be one chapter behind.
+      if (record.restartResumes && Number.isInteger(record.resumeChapters) && record.chaptersDone > record.resumeChapters + 1) {
         record.restartResumes = 0
         record.resumeChapters = null
         this.persist()
@@ -647,6 +668,16 @@ class ChapterbotEpubManager extends EventEmitter {
       beforeCopy()
       finalPath = await this.placeFile(temp, dir, base)
     } catch (error) {
+      if (isUnreachable(error)) {
+        // chapterbot went away mid-download; it keeps the finished job, so the download is tried again once it answers
+        Logger.warn(`[ChapterbotEpubManager] Downloading the EPUB of job ${record.jobId} failed, trying again when chapterbot answers: ${error.message}`)
+        record.status = 'running'
+        record.stage = UNREACHABLE
+        record.pollFailures++
+        this.broadcast(record)
+        this.schedule(record)
+        return
+      }
       Logger.error(`[ChapterbotEpubManager] Saving the EPUB of job ${record.jobId} for "${record.libraryItemId}" failed: ${error.message}`)
       return this.fail(record, 'Saving the EPUB into the library failed')
     } finally {
@@ -878,7 +909,7 @@ class ChapterbotEpubManager extends EventEmitter {
         this.cancelled(record)
         return this.toJSON(record)
       }
-      if (error.status !== undefined && error.status < 500) {
+      if (!isUnreachable(error)) {
         Logger.error(`[ChapterbotEpubManager] Cancelling EPUB job ${jobId} failed: ${error.message}`)
         throw new EpubJobError(502, 'Chapterbot could not cancel the EPUB job')
       }
@@ -897,6 +928,7 @@ class ChapterbotEpubManager extends EventEmitter {
       return this.toJSON(record)
     }
     record.cancelRequested = true
+    this.persist()
     this.broadcast(record)
     // "deleted": the job had already finished on the sidecar and its result is gone, so it is cancelled here too
     // a queued job is cancelled at once; a running one stops at its next segment (seen on a later poll)
