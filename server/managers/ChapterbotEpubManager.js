@@ -25,7 +25,8 @@ const { writeJsonAtomic, readJson } = require('../utils/autoPipeline/store')
  * One job per library item. Running jobs, and the latest finished job of an item for FINISHED_TTL_MS, are persisted to
  * MetadataPath/pipeline/epub-jobs.json once init() has run. On boot every running entry is adopted and followed again
  * (a job the sidecar no longer knows is marked failed), so the EPUB of a job that was running across a restart still
- * lands in the library, and a finished one still answers GET. An entry that cannot be adopted for a passing reason
+ * lands in the library, and a finished one still answers GET (a job that failed only because chapterbot went away is
+ * adopted again too, see mayStillResume). An entry that cannot be adopted for a passing reason
  * (chapterbot not configured at boot, a database error) stays in the file for the next boot.
  * A job started by a build without this file (before the fork's persistence) cannot be recovered: start it again.
  *
@@ -40,6 +41,7 @@ const FINISHED = new Set(['done', 'failed', 'cancelled'])
 const POLL_MS = 15000
 /** Give up following a job after this many failed status polls in a row (about 10 minutes at POLL_MS) */
 const MAX_POLL_FAILURES = 40
+const LOST_CONTACT = 'Lost contact with chapterbot'
 /** A job a chapterbot restart interrupted is resumed (its transcript goes on) at most this many times */
 const MAX_RESTART_RESUMES = 3
 /** A GET refreshes the status from the sidecar when the last poll is older than this */
@@ -113,7 +115,7 @@ class ChapterbotEpubManager extends EventEmitter {
     let adopted = 0
     this.deferred = []
     for (const entry of Array.isArray(entries) ? entries : []) {
-      if (entry && FINISHED.has(entry.status)) {
+      if (entry && FINISHED.has(entry.status) && !this.mayStillResume(entry)) {
         this.restoreFinished(entry)
         continue
       }
@@ -131,6 +133,20 @@ class ChapterbotEpubManager extends EventEmitter {
 
   isEntry(entry) {
     return !!entry && typeof entry.libraryItemId === 'string' && typeof entry.jobId === 'string' && JOB_ID_RE.test(entry.jobId)
+  }
+
+  /**
+   * A job that failed only because chapterbot went away (it stopped under the job, or stayed unreachable) may still
+   * be resumable there, e.g. when both containers were stopped and chapterbot came back after this server: it is
+   * adopted again on boot rather than kept as finished. The first poll resumes it, or fails it for good.
+   *
+   * @param {Object} entry - persisted finished entry
+   * @returns {boolean}
+   */
+  mayStillResume(entry) {
+    if (entry.status !== 'failed' || typeof entry.error !== 'string') return false
+    if (Number.isInteger(entry.restartResumes) && entry.restartResumes >= MAX_RESTART_RESUMES) return false
+    return entry.error === LOST_CONTACT || entry.error.startsWith('Chapterbot: interrupted')
   }
 
   /**
@@ -433,7 +449,7 @@ class ChapterbotEpubManager extends EventEmitter {
       if (error.status === 404) return this.fail(record, 'The job no longer exists on chapterbot')
       record.pollFailures++
       Logger.warn(`[ChapterbotEpubManager] Polling EPUB job ${record.jobId} failed (${record.pollFailures}): ${error.message}`)
-      if (record.pollFailures >= MAX_POLL_FAILURES) return this.fail(record, 'Lost contact with chapterbot')
+      if (record.pollFailures >= MAX_POLL_FAILURES) return this.fail(record, LOST_CONTACT)
       return
     }
     record.lastPolledAt = this.now()

@@ -1022,6 +1022,59 @@ describe('Chapterbot EPUB endpoints', () => {
       expect(record().status).to.equal('failed')
     })
 
+    it('adopts again on boot a job that failed only because chapterbot went away', async () => {
+      fs.mkdirSync(Path.dirname(persistPath), { recursive: true })
+      const failed = { libraryItemId: bookItemId, jobId: JOB_ID, origin: 'user', userId: 'user-1', createdAt: 1, status: 'failed', finishedAt: Date.now(), restartResumes: 0 }
+      const resumes = () => sidecar.requests.filter((r) => r.method === 'POST' && r.url === `/v1/jobs/${JOB_ID}/resume`).length
+      const boot = async (entry) => {
+        fs.writeFileSync(persistPath, JSON.stringify([entry]))
+        const restarted = freshManager()
+        await restarted.init({ persistPath })
+        return restarted
+      }
+
+      // chapterbot stopped under the job: resumed where its transcript left off
+      sidecar.state = { ...sidecar.state, status: 'failed', error: 'interrupted by service shutdown', resumable: true, chaptersDone: 3 }
+      let restarted = await boot({ ...failed, error: 'Chapterbot: interrupted by service shutdown' })
+      try {
+        await until(() => restarted.getRecord(bookItemId).status === 'queued' && restarted.getRecord(bookItemId).chaptersDone === 3)
+        expect(resumes()).to.equal(1)
+        await restarted.persistChain
+        expect(JSON.parse(fs.readFileSync(persistPath, 'utf8'))[0]).to.include({ restartResumes: 1 }).and.not.have.property('status')
+      } finally {
+        restarted.reset()
+      }
+
+      // chapterbot was unreachable for a while: the job is followed again
+      sidecar.state = { ...sidecar.state, status: 'running', error: null, resumable: false }
+      restarted = await boot({ ...failed, error: 'Lost contact with chapterbot' })
+      try {
+        await until(() => restarted.getRecord(bookItemId).status === 'running')
+        expect(resumes()).to.equal(1)
+      } finally {
+        restarted.reset()
+      }
+    })
+
+    it('keeps a job that failed on its own, or ran out of resumes, as finished on boot', async () => {
+      fs.mkdirSync(Path.dirname(persistPath), { recursive: true })
+      const failed = { libraryItemId: bookItemId, jobId: JOB_ID, origin: 'user', userId: 'user-1', createdAt: 1, status: 'failed', finishedAt: Date.now() }
+      for (const entry of [
+        { ...failed, error: 'Chapterbot: AudioError: decode failed' },
+        { ...failed, error: 'Chapterbot: interrupted by service shutdown', restartResumes: 3 }
+      ]) {
+        fs.writeFileSync(persistPath, JSON.stringify([entry]))
+        const restarted = freshManager()
+        try {
+          await restarted.init({ persistPath })
+          expect(restarted.getRecord(bookItemId)).to.include({ status: 'failed', error: entry.error })
+          expect(sidecar.requests).to.have.length(0)
+        } finally {
+          restarted.reset()
+        }
+      }
+    })
+
     it('does not resume an interrupted job the user had asked to cancel, or one that failed on its own', async () => {
       await ChapterbotEpubManager.init({ persistPath })
       expect((await call('startEpubJob')).statusCode).to.equal(202)
