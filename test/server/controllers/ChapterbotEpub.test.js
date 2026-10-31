@@ -1047,6 +1047,54 @@ describe('Chapterbot EPUB endpoints', () => {
       expect(ChapterbotEpubManager.pollDelay(record)).to.equal(pollMs)
     })
 
+    it('a resumed job that gets further has its resumes back (only a crash loop runs out)', async () => {
+      await ChapterbotEpubManager.init({ persistPath })
+      expect((await call('startEpubJob')).statusCode).to.equal(202)
+      const record = ChapterbotEpubManager.getRecord(bookItemId)
+      clearTimeout(record.timer)
+      for (let done = 1; done <= 5; done++) {
+        sidecar.state = { ...sidecar.state, status: 'failed', error: 'interrupted by a service restart', resumable: true, chaptersDone: done }
+        await ChapterbotEpubManager.refresh(record)
+        expect(record).to.include({ status: 'queued', restartResumes: 1, resumeChapters: done })
+        // the same chapter again is no progress
+        sidecar.state = { ...sidecar.state, status: 'running' }
+        await ChapterbotEpubManager.refresh(record)
+        expect(record.restartResumes).to.equal(1)
+        sidecar.state = { ...sidecar.state, chaptersDone: done + 1 }
+        await ChapterbotEpubManager.refresh(record)
+        expect(record).to.include({ status: 'running', restartResumes: 0, resumeChapters: null })
+      }
+      await ChapterbotEpubManager.persistChain
+      expect(JSON.parse(fs.readFileSync(persistPath, 'utf8'))[0]).to.include({ restartResumes: 0 }).and.not.have.property('resumeChapters')
+    })
+
+    it('a cancel while chapterbot cannot be reached is sent when it answers, and the job is never resumed', async () => {
+      await ChapterbotEpubManager.init({ persistPath })
+      expect((await call('startEpubJob')).statusCode).to.equal(202)
+      clearTimeout(ChapterbotEpubManager.getRecord(bookItemId).timer)
+      sidecar.down = true
+      const res = await call('cancelEpubJob', { params: { jobId: JOB_ID } })
+      expect(res.statusCode).to.equal(200)
+      expect(res.json.firstCall.args[0]).to.include({ status: 'queued', cancelRequested: true })
+      await ChapterbotEpubManager.persistChain
+      expect(JSON.parse(fs.readFileSync(persistPath, 'utf8'))[0]).to.include({ cancelPending: true })
+
+      // this server restarts too; chapterbot comes back with the job interrupted (resumable)
+      ChapterbotEpubManager.reset()
+      sidecar.down = false
+      sidecar.state = { ...sidecar.state, status: 'failed', error: 'interrupted by a service restart', resumable: true }
+      sidecar.deleteAnswer = { status: 'deleted' }
+      const restarted = freshManager()
+      try {
+        await restarted.init({ persistPath })
+        await until(() => restarted.getRecord(bookItemId).status === 'cancelled')
+        expect(sidecar.requests.some((r) => r.method === 'DELETE' && r.url === `/v1/jobs/${JOB_ID}`)).to.equal(true)
+        expect(sidecar.requests.some((r) => r.url.endsWith('/resume'))).to.equal(false)
+      } finally {
+        restarted.reset()
+      }
+    })
+
     it('adopts again on boot a job that failed only because chapterbot went away', async () => {
       fs.mkdirSync(Path.dirname(persistPath), { recursive: true })
       const failed = { libraryItemId: bookItemId, jobId: JOB_ID, origin: 'user', userId: 'user-1', createdAt: 1, status: 'failed', finishedAt: Date.now(), restartResumes: 0 }
