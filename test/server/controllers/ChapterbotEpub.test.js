@@ -79,6 +79,8 @@ async function startSidecar() {
     down: false,
     /** when set, GET result has its connection dropped (chapterbot stopped mid-download) */
     dropResult: false,
+    /** the same for GET readalong */
+    dropReadAlong: false,
     /** answer of GET job / POST resume other than 200 / 202 */
     getStatus: 200,
     resumeStatus: 202
@@ -113,6 +115,7 @@ async function startSidecar() {
         return
       }
       if (req.method === 'GET' && req.url === `/v1/jobs/${JOB_ID}/readalong`) {
+        if (sidecar.dropReadAlong) return req.socket.destroy()
         if (sidecar.readAlong === null) return json(404, { detail: { code: 'not_found', message: 'no read-along data' } })
         if (typeof sidecar.readAlong === 'string') {
           res.writeHead(200, { 'Content-Type': 'application/json' })
@@ -749,7 +752,7 @@ describe('Chapterbot EPUB endpoints', () => {
         expect(ChapterbotEpubManager.jobs.get(bookItemId).error).to.equal(null)
         expect(fs.existsSync(Path.join(itemDir, EPUB_NAME))).to.equal(true)
         expect(fs.existsSync(Path.join(metadataDir, 'items', bookItemId, 'readalong'))).to.equal(false)
-        expect(Logger.warn.calledWithMatch(/Saving the read-along data of EPUB job/)).to.equal(true)
+        expect(Logger.warn.calledWithMatch(/(Saving|Fetching) the read-along data of EPUB job/)).to.equal(true)
         expect(clientEmitter.calledOnceWith('user-1', 'chapterbot_epub_done')).to.equal(true)
       })
     }
@@ -1118,7 +1121,7 @@ describe('Chapterbot EPUB endpoints', () => {
       expect(record.error).to.match(/^Chapterbot refused the job status: .*returned 401/)
     })
 
-    it('downloads the EPUB again when chapterbot went away mid-download', async () => {
+    it('downloads the EPUB and its read-along data again when chapterbot went away mid-download', async () => {
       await ChapterbotEpubManager.init({ persistPath })
       const ended = []
       ChapterbotEpubManager.on('ended', (job) => ended.push(job))
@@ -1133,10 +1136,19 @@ describe('Chapterbot EPUB endpoints', () => {
       expect(ended).to.have.length(0)
       expect(fs.readdirSync(itemDir)).to.deep.equal([])
 
+      // the EPUB comes through, the read-along data does not: still nothing in the library
       sidecar.dropResult = false
+      sidecar.dropReadAlong = true
+      await ChapterbotEpubManager.refresh(record)
+      await record.finishing
+      expect(record).to.include({ status: 'running', stage: 'unreachable' })
+      expect(fs.readdirSync(itemDir)).to.deep.equal([])
+
+      sidecar.dropReadAlong = false
       await until(() => ended.length === 1)
-      expect(ended[0]).to.include({ status: 'done', fileName: 'Black Ice (from audio).epub' })
+      expect(ended[0]).to.include({ status: 'done', fileName: 'Black Ice (from audio).epub', ebookRole: 'primary' })
       expect(fs.readdirSync(itemDir)).to.deep.equal(['Black Ice (from audio).epub'])
+      expect(fs.readdirSync(Path.join(metadataDir, 'items', bookItemId, 'readalong'))).to.have.length(1)
     })
 
     it('a cancel while chapterbot cannot be reached is sent when it answers, and the job is never resumed', async () => {

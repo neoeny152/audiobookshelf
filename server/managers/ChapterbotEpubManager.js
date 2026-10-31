@@ -645,6 +645,7 @@ class ChapterbotEpubManager extends EventEmitter {
    */
   async saveAndScan(record, { dir, staging, temp, hadPrimaryEbook }, beforeCopy) {
     let finalPath = null
+    let readAlongData = null
     try {
       await fs.ensureDir(staging)
       await fs.remove(temp)
@@ -664,12 +665,14 @@ class ChapterbotEpubManager extends EventEmitter {
       }
       // 'finish' resolved the download; wait for the file to be closed before copying it
       await closed
+      // fetched before the EPUB goes into the library, so chapterbot going away now is retried like the download
+      readAlongData = await this.fetchReadAlong(record)
       const base = sanitizeFilename(`${record.title} (from audio)`) || 'Book (from audio)'
       beforeCopy()
       finalPath = await this.placeFile(temp, dir, base)
     } catch (error) {
       if (isUnreachable(error)) {
-        // chapterbot went away mid-download; it keeps the finished job, so the download is tried again once it answers
+        // chapterbot went away mid-download; it keeps the finished job, so the downloads are tried again once it answers
         Logger.warn(`[ChapterbotEpubManager] Downloading the EPUB of job ${record.jobId} failed, trying again when chapterbot answers: ${error.message}`)
         record.status = 'running'
         record.stage = UNREACHABLE
@@ -687,7 +690,7 @@ class ChapterbotEpubManager extends EventEmitter {
     record.fileName = Path.basename(finalPath)
     Logger.info(`[ChapterbotEpubManager] Wrote "${finalPath}" from EPUB job ${record.jobId}`)
 
-    const hasReadAlong = await this.saveReadAlong(record, finalPath)
+    const hasReadAlong = await this.saveReadAlong(record, finalPath, readAlongData)
 
     try {
       await this.scanItem(record.libraryItemId)
@@ -708,16 +711,35 @@ class ChapterbotEpubManager extends EventEmitter {
   }
 
   /**
-   * Fetch the read-along data built with the EPUB and store it under the item's metadata folder, keyed by the
-   * placed EPUB's ino (see utils/readAlong.js). Never fails the job: the EPUB works without it.
+   * Fetch the read-along data built with the EPUB. Only chapterbot going away fails this (the caller tries again
+   * later); otherwise the EPUB is saved without it.
+   *
+   * @param {Object} record
+   * @returns {Promise<*>} the data, or null
+   * @throws {Error} when chapterbot cannot be reached
+   */
+  async fetchReadAlong(record) {
+    try {
+      return await this.client.downloadJobReadAlong(record.jobId)
+    } catch (error) {
+      if (isUnreachable(error)) throw error
+      Logger.warn(`[ChapterbotEpubManager] Fetching the read-along data of EPUB job ${record.jobId} failed: ${error.message}`)
+      return undefined
+    }
+  }
+
+  /**
+   * Store the read-along data under the item's metadata folder, keyed by the placed EPUB's ino (see
+   * utils/readAlong.js). Never fails the job: the EPUB works without it.
    *
    * @param {Object} record
    * @param {string} finalPath - the EPUB in the library item folder
+   * @param {*} data - from fetchReadAlong: null when the sidecar has none, undefined when fetching it failed
    * @returns {Promise<boolean>} whether read-along data was saved
    */
-  async saveReadAlong(record, finalPath) {
+  async saveReadAlong(record, finalPath, data) {
+    if (data === undefined) return false
     try {
-      const data = await this.client.downloadJobReadAlong(record.jobId)
       if (!data) {
         Logger.warn(`[ChapterbotEpubManager] EPUB job ${record.jobId} has no read-along data (sidecar older than the feature), saved the EPUB without it`)
         return false
