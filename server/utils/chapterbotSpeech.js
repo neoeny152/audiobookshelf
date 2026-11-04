@@ -500,7 +500,7 @@ const ANCHOR_WORDS = 3
  * The part of a context clip that comes after the speech the start's before clip ended with. A clip that starts in
  * the previous sentence keeps Whisper from dropping a short heading after the pause ("...sex at all. 36. After lunch"
  * where a clip from inside the pause only gives "After lunch"); the text after the last ANCHOR_WORDS words of `before`
- * is what follows the start.
+ * is what follows the start (the last of them exact, and one of the two before it).
  *
  * @param {string} context - transcript of a clip that starts before the pause
  * @param {string} before - transcript of the clip before the start
@@ -516,20 +516,13 @@ function textAfterAnchor(context, before) {
   if (anchor.length < ANCHOR_WORDS) return null
   const raw = words(context)
   const n = raw.map(norm)
-  for (let j = n.length - 1; j >= ANCHOR_WORDS - 1; j--) {
-    let k = 0
-    let p = j
-    // empty normalised words (a lone dash) are skipped
-    while (k < ANCHOR_WORDS && p >= 0) {
-      if (!n[p]) {
-        p--
-        continue
-      }
-      if (n[p] !== anchor[ANCHOR_WORDS - 1 - k]) break
-      k++
-      p--
-    }
-    if (k === ANCHOR_WORDS) return raw.slice(j + 1).join(' ')
+  // the last word has to match and one of the two before it (Whisper hears "let him down" once, "let them down" once)
+  for (let j = n.length - 1; j >= 0; j--) {
+    if (n[j] !== anchor[ANCHOR_WORDS - 1]) continue
+    const prev = []
+    for (let p = j - 1; p >= 0 && prev.length < ANCHOR_WORDS - 1; p--) if (n[p]) prev.push(n[p])
+    const hits = prev.filter((w, k) => w === anchor[ANCHOR_WORDS - 2 - k]).length
+    if (hits >= 1) return raw.slice(j + 1).join(' ')
   }
   return null
 }

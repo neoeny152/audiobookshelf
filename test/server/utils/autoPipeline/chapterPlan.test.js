@@ -316,7 +316,8 @@ describe('autoPipeline chapterPlan', () => {
     })
 
     it('nothing to do: real titles, titles that match the speech, too few or disagreeing numbers', () => {
-      const named = peck().map((c, i) => ({ ...c, title: `The ${i}` }))
+      // titles that the speech never names
+      const named = peck().map((c, i) => ({ ...c, title: ['Rain', 'Wind', 'Snow', 'Hail', 'Fog', 'Sun', 'Ice', 'Mud', 'Dust', 'Ash', 'Salt', 'Smoke'][i] }))
       expect(plan.retitleFromSpeech(named, T)).to.equal(null)
       // the narrator's numbers match the positions
       const matching = peck().map((c, i) => ({ ...c, speech: i > 0 ? speech({ heading: true, heard: `Chapter ${i + 1}` }) : null }))
@@ -334,6 +335,28 @@ describe('autoPipeline chapterPlan', () => {
           T
         )
       ).to.equal(null)
+    })
+
+    it('named titles shifted either way are put back where they are heard', () => {
+      const names = ['Opening Credits', 'The Storm', 'Harbor Lights', 'Black Water', 'The Long Night', 'Ashes', 'Low Tide', 'Ironclad', 'The Verdict', 'End Credits']
+      const real = names.map((title, i) => ({ index: i, title, proposedStart: i * 600, confidence: 'high', reason: 'inside-pause', speech: i ? speech({ before: 'and so it went.', after: `${title}. The rain fell.` }) : null }))
+      for (const shift of [1, -1, 2]) {
+        // the list's titles moved by `shift` positions; the speech still says the real ones
+        const list = real.map((c, i) => ({ ...c, title: names[i - shift] ?? `Chapter ${i + 1}` }))
+        const r = plan.retitleFromSpeech(list, 6000)
+        expect(r.offset, `shift ${shift}`).to.equal(-shift)
+        for (const row of r.rows.filter((x) => x.confident && x.why === 'heard')) expect(row.to).to.equal(names[row.index])
+      }
+      // one position behind: the first chapter (never speech checked) follows the second; the last title fell off the
+      // end of the list, so the last chapter keeps its title unconfirmed
+      const behind = plan.retitleFromSpeech(
+        real.map((c, i) => ({ ...c, title: names[i - 1] ?? 'Chapter 1' })),
+        6000
+      )
+      expect(behind.rows.find((r) => r.index === 0)).to.include({ to: 'Opening Credits', confident: true, why: 'renumbered' })
+      expect(behind.rows.find((r) => r.index === 9)).to.include({ to: 'The Verdict', confident: false })
+      // the real list: nothing to shift
+      expect(plan.retitleFromSpeech(real, 6000)).to.equal(null)
     })
 
     it('bare number titles ("1".."N") are placeholders too', () => {

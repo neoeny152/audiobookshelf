@@ -96,6 +96,8 @@ describe('chapterbotSpeech', () => {
       // the last occurrence counts
       expect(chapterbotSpeech.textAfterAnchor('sex at all. Then sex at all. 37. Next', before)).to.equal('37. Next')
       expect(chapterbotSpeech.textAfterAnchor('Something else entirely.', before)).to.equal(null)
+      // Whisper hears the anchor a little differently in the two clips
+      expect(chapterbotSpeech.textAfterAnchor('destined to let him down. 65. Just as I thought.', 'different from the others, destined to let them down.')).to.equal('65. Just as I thought.')
       expect(chapterbotSpeech.textAfterAnchor('anything', 'too short')).to.equal(null)
     })
   })

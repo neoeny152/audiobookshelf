@@ -4,6 +4,7 @@
  */
 
 const crypto = require('crypto')
+const chapterbotSpeech = require('../chapterbotSpeech')
 
 /** Starts closer than this compare equal (Audible ms rounding, float noise) */
 const EQUAL_TOL_SEC = 0.001
@@ -238,12 +239,38 @@ const BACK_MATTER = [
 ]
 const BACK_MATTER_LEAD_WORDS = 15
 
-/** The chapter number the speech check heard at a start ("Chapter 12", also a bare "Twelve." read out alone) */
-function heardNumber(c) {
-  const s = c?.speech
-  if (!s || s.late || s.early || typeof s.heard !== 'string') return null
-  const m = s.heard.match(/^Chapter (\d+)$/)
-  return m ? Number(m[1]) : null
+/** Titles shifted by at most this many positions against the speech are found */
+const MAX_TITLE_SHIFT = 5
+
+/**
+ * A title in the form the speech check reports headings: "Chapter 3" / "3" / "003" / "Chapter Three: The Rain" /
+ * "3. Kaz" -> "Chapter 3", "Part One" -> "Part 1", "Prologue" -> "Prologue"; null for other titles.
+ *
+ * @param {string} title
+ * @returns {string|null}
+ */
+function titleHeading(title) {
+  const n = placeholderNumber(title)
+  if (n) return `Chapter ${n}`
+  return chapterbotSpeech.heardHeading(String(title || ''))
+}
+
+/**
+ * Whether the speech at a start confirms a title there: the heading the speech check heard is the title's, or the
+ * title's own heading words are heard right at the start (chapterbotSpeech.assessSpeech, so chapter names count too).
+ * Never at a LATE or EARLY start.
+ *
+ * @param {string} title
+ * @param {Object} speech - speech verdict with its before and after text
+ * @returns {boolean}
+ */
+function titleHeardIn(title, speech) {
+  if (!speech || speech.late || speech.early) return false
+  const h = titleHeading(title)
+  if (h && speech.heard === h) return true
+  if (!speech.after) return false
+  const a = chapterbotSpeech.assessSpeech(title, speech.before, speech.after)
+  return a.heading && !a.late && !a.early
 }
 
 function leadWords(text, n) {
@@ -255,98 +282,134 @@ function leadWords(text, n) {
 }
 
 /**
- * Titles from the spoken headings, for placeholder titles ("Chapter 1".."Chapter N" or "1".."N" by position) whose
- * numbers are consistently offset against what the narrator says. Audible (and the m4b copied from it) often counts
- * the opening credits and front matter as chapters: in Peck & Peck "Chapter 3" is where the narrator says "One.".
+ * Titles from the speech when the chapter list's titles are shifted against what the narrator says, whatever made
+ * the list (Audible, the embedded chapters) and whatever the titles look like ("Chapter 3", "3", "Chapter 3: Rain",
+ * "3. Kaz", chapter names). Audible and the m4b copied from it often count the opening credits and front matter as
+ * chapters: in Peck & Peck "Chapter 3" is where the narrator says "One.", so the titles are shifted by 2.
  *
- * Only when the heard numbers agree on one offset k = position - spoken number (k != 0) at RETITLE_MIN_AGREE of the
- * starts where a number was heard, and at half the chapters or more. Then, per chapter:
- * - heard number on the offset: "Chapter n" (confident, 'heard')
- * - heard number off the offset: suggestion only ('heard-disagrees'; a start or a title is wrong there)
- * - nothing heard between two starts on the offset: renumbered by the offset (confident, 'renumbered'; the start
- *   itself is still unconfirmed, see evaluatePolicy)
- * - before the first numbered chapter with no number left (position - k < 1): front matter. The first section at
- *   0 s is "Opening Credits", other short ones "Front Matter" (confident, 'front-matter'); one longer than
+ * Detection: for every start, the shifts s (|s| <= MAX_TITLE_SHIFT) at which the title of chapter i - s is heard
+ * there (titleHeardIn). One shift s != 0 has to explain RETITLE_MIN_AGREE of the starts where any nearby title was
+ * heard, at least 3 starts and half the chapters. Then, per chapter:
+ * - the shifted title heard: that title (confident, 'heard')
+ * - another title or heading heard: suggestion only ('heard-disagrees'; a start or a title is wrong there)
+ * - a named heading heard ("Prologue", "Epilogue") that no title explains: that heading outside the confirmed run
+ *   (confident, 'heard'), a suggestion inside it; a part heading ("Part 2") counts as nothing heard
+ * - the first chapter (never speech checked) takes the shifted title when the second start confirms the shift
+ * - nothing heard between two starts on the shift: the shifted title (confident, 'renumbered'; the start itself is
+ *   still unconfirmed, see evaluatePolicy)
+ * - before the first confirmed start with no title left to shift in: front matter. The first section at 0 s is
+ *   "Opening Credits", other short ones "Front Matter" (confident, 'front-matter'); one longer than
  *   FRONT_MATTER_MAX_SEC may be an unannounced prologue: suggestion only
- * - after the last numbered chapter: "End Credits" when credits are heard at its start or end, a back matter name
- *   when its first words say so (confident, 'back-matter'); otherwise the offset number as a suggestion only
- * - a named heading heard anywhere outside the run ("Prologue", "Epilogue") is used (confident, 'heard')
+ * - after the last confirmed start: "End Credits" when credits are heard at its start or end, a back matter name when
+ *   its first words say so (confident, 'back-matter'); otherwise the shifted title as a suggestion only
+ * - other unconfirmed starts at the edges: the shifted title as a suggestion only ('renumbered-edge'), or the title as
+ *   it is, unconfirmed, when no title is left to shift in
  *
  * @param {{index: number, title: string, proposedStart?: number, start?: number, speech?: Object}[]} chapters - snap
  *   chapters with speech verdicts, in order
  * @param {number} T - book duration in seconds
  * @returns {{offset: number, rows: {index: number, from: string, to: string, confident: boolean, why: string}[]}|null}
- *   null when the titles are not placeholders or the speech does not show one offset
+ *   offset: the shift (the title at chapter i belongs to chapter i + offset); null when the speech shows no shift
  */
 function retitleFromSpeech(chapters, T) {
-  if (!Array.isArray(chapters) || !hasPlaceholderTitles(chapters)) return null
-  const obs = []
-  chapters.forEach((c, i) => {
-    const n = i > 0 ? heardNumber(c) : null
-    if (n) obs.push({ i, k: i + 1 - n })
+  if (!Array.isArray(chapters) || chapters.length < 3) return null
+  const n = chapters.length
+  const titles = chapters.map((c) => String(c.title ?? ''))
+  // shifts heard at each start
+  const heardShifts = chapters.map((c, i) => {
+    const out = new Set()
+    if (i === 0 || !c.speech) return out
+    for (let s = -MAX_TITLE_SHIFT; s <= MAX_TITLE_SHIFT; s++) {
+      const j = i - s
+      if (j >= 0 && j < n && titleHeardIn(titles[j], c.speech)) out.add(s)
+    }
+    return out
   })
-  if (obs.length < 3) return null
+  const informative = heardShifts.filter((set) => set.size).length
   const counts = new Map()
-  for (const o of obs) counts.set(o.k, (counts.get(o.k) || 0) + 1)
+  for (const set of heardShifts) for (const s of set) counts.set(s, (counts.get(s) || 0) + 1)
   let k = null
   let best = 0
-  for (const [key, n] of counts) {
-    if (n > best) {
-      best = n
-      k = key
+  for (const [s, cnt] of counts) {
+    if (cnt > best || (cnt === best && Math.abs(s) < Math.abs(k))) {
+      best = cnt
+      k = s
     }
   }
-  if (k === 0 || best < RETITLE_MIN_AGREE * obs.length || best * 2 < chapters.length - 1) return null
+  if (k === null || k === 0 || best < 3 || best < RETITLE_MIN_AGREE * informative || best * 2 < n - 1) return null
+  // the current titles heard at many starts too (repeated names): not a shift
+  if ((counts.get(0) || 0) * 2 >= best) return null
 
-  const agree = obs.filter((o) => o.k === k)
-  const first = agree[0].i
-  const last = agree[agree.length - 1].i
+  const agree = heardShifts.map((set) => set.has(k))
+  const first = agree.indexOf(true)
+  const last = agree.lastIndexOf(true)
   const startOf = (c) => Number(c.proposedStart ?? c.start)
-  const endOf = (i) => (i + 1 < chapters.length ? startOf(chapters[i + 1]) : T)
-  const heardAt = new Map(obs.map((o) => [o.i, o.k]))
+  const endOf = (i) => (i + 1 < n ? startOf(chapters[i + 1]) : T)
+  const shifted = (i) => (i - k >= 0 && i - k < n ? titles[i - k] : null)
   const rows = []
   const add = (i, to, confident, why) => {
-    if (to !== chapters[i].title) rows.push({ index: chapters[i].index ?? i, from: chapters[i].title, to, confident, why })
+    if (to && to !== titles[i]) rows.push({ index: chapters[i].index ?? i, from: titles[i], to, confident, why })
   }
 
-  for (let i = 0; i < chapters.length; i++) {
+  for (let i = 0; i < n; i++) {
     const c = chapters[i]
-    const n = i + 1 - k
-    const named = c.speech && !c.speech.late && !c.speech.early && typeof c.speech.heard === 'string' && !heardNumber(c) ? c.speech.heard : null
-    if (heardAt.has(i)) {
-      const spoken = i + 1 - heardAt.get(i)
-      if (heardAt.get(i) === k) add(i, `Chapter ${spoken}`, true, 'heard')
-      else add(i, `Chapter ${spoken}`, false, 'heard-disagrees')
+    const s = c.speech && !c.speech.late && !c.speech.early ? c.speech : null
+    const named = s && typeof s.heard === 'string' && !/^Chapter \d+$/.test(s.heard) ? s.heard : null
+    if (agree[i]) {
+      add(i, shifted(i), true, 'heard')
+      continue
+    }
+    if (heardShifts[i].size) {
+      const other = [...heardShifts[i]].sort((a, b) => Math.abs(a - k) - Math.abs(b - k))[0]
+      add(i, titles[i - other], false, 'heard-disagrees')
+      continue
+    }
+    if (s && s.heard && !named) {
+      add(i, s.heard, false, 'heard-disagrees')
+      continue
+    }
+    // the shifted title's own heading ("Epilogue - Margot", "PART 7: MATTHEW") heard
+    if (named && shifted(i) && titleHeading(shifted(i)) === named) {
+      add(i, shifted(i), true, 'heard')
+      continue
+    }
+    // a part heading ("Part 2. Chapter 12") says nothing about the chapter title: as if nothing was heard
+    if (named && !(/^Part \d+$/.test(named) && shifted(i))) {
+      // outside the confirmed run a prologue or epilogue is what it says; inside it, it may be prose: only a suggestion
+      if (i < first || i > last) add(i, named, true, 'heard')
+      else add(i, named, false, 'heard-disagrees')
+      continue
+    }
+    // the first chapter is never speech checked: it takes the shifted title when the next start confirms the shift
+    if (i === 0 && first === 1 && shifted(0)) {
+      add(0, shifted(0), true, 'renumbered')
       continue
     }
     if (i > first && i < last) {
-      // between two starts on the offset; both nearest heard numbers have to be on it
+      // between two starts on the shift: both nearest starts where something was heard have to be on it
       let p = i - 1
-      while (p > first && !heardAt.has(p)) p--
+      while (p > first && !heardShifts[p].size) p--
       let q = i + 1
-      while (q < last && !heardAt.has(q)) q++
-      const onOffset = heardAt.get(p) === k && heardAt.get(q) === k
-      add(i, named || `Chapter ${n}`, onOffset && !named ? true : !!named, named ? 'heard' : onOffset ? 'renumbered' : 'heard-disagrees')
-      continue
-    }
-    if (named) {
-      add(i, named, true, 'heard')
+      while (q < last && !heardShifts[q].size) q++
+      if (agree[p] && agree[q] && shifted(i)) add(i, shifted(i), true, 'renumbered')
+      else add(i, shifted(i), false, 'renumbered-edge')
       continue
     }
     if (i < first) {
-      if (n >= 1) add(i, `Chapter ${n}`, false, 'renumbered-edge')
+      if (shifted(i)) add(i, shifted(i), false, 'renumbered-edge')
       else if (endOf(i) - startOf(c) > FRONT_MATTER_MAX_SEC) add(i, 'Prologue', false, 'front-matter-long')
       else add(i, i === 0 && startOf(c) < 1 ? 'Opening Credits' : 'Front Matter', true, 'front-matter')
       continue
     }
-    // after the last numbered chapter
-    const next = chapters[i + 1]
+    // after the last confirmed start
     const own = String(c.speech?.after || '')
-    const tail = String(next?.speech?.before || '')
+    const tail = String(chapters[i + 1]?.speech?.before || '')
     const back = BACK_MATTER.find((b) => b.re.test(leadWords(own, BACK_MATTER_LEAD_WORDS)))
     if (back) add(i, back.title, true, 'back-matter')
     else if (CREDITS_RE.test(own) || CREDITS_RE.test(tail)) add(i, 'End Credits', true, 'back-matter')
-    else add(i, `Chapter ${n}`, false, 'renumbered-edge')
+    else if (shifted(i)) add(i, shifted(i), false, 'renumbered-edge')
+    // no title left to shift in (the list's last titles moved off its end): the title stays, but is not confirmed
+    else rows.push({ index: c.index ?? i, from: titles[i], to: titles[i], confident: false, why: 'renumbered-edge' })
   }
   return { offset: k, rows }
 }
@@ -531,6 +594,7 @@ module.exports = {
   audioFingerprint,
   hasPlaceholderTitles,
   placeholderNumber,
+  titleHeading,
   retitleFromSpeech,
   applyRetitle,
   RECHECK_CLIP_SEC,
