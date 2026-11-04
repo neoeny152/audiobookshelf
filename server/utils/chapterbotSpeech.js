@@ -10,7 +10,8 @@
  *   ignored (the start looks right), or for "Chapter N ..." the number N alone as the first word; not EARLY
  * - heard (not in the script, additive): a spoken heading such as "Chapter 3", "Part 2" or "Prologue" starting within
  *   the first 5 words of the after-clip, normalised (number words and roman numerals become digits), whatever the
- *   title is; null when none is heard, and null when the start is LATE or EARLY (the clip may hold the neighbouring
+ *   title is; a number read out alone as the first clause ("One. I've been called...") is heard as "Chapter 1";
+ *   null when none is heard, and null when the start is LATE or EARLY (the clip may hold the neighbouring
  *   chapter). Clients may offer it as the chapter title.
  * LATE and EARLY only apply to titles that start with chapter/prologue/epilogue/interlude/part, as in the script.
  *
@@ -212,6 +213,41 @@ function spokenNumberAt(arr, i) {
   return n
 }
 
+/** Words a spoken number can be made of ("one hundred and two") */
+const BARE_NUMBER_WORD_RE = /^(\d{1,3}|and|hundred)$/
+/** A bare number heading is at most this many words ("one hundred and twenty one") */
+const BARE_NUMBER_MAX_WORDS = 5
+
+/**
+ * A chapter number read out on its own as the first words of the clip, ending at clause punctuation: "One. I've been
+ * called a thief" or "84. As you know" -> "Chapter 84" (Peck & Peck's narrator never says "Chapter"). Only digits and
+ * number words up to the hundreds; never a one-letter roman numeral ("I. I've" is the pronoun), and not a number
+ * that runs on into the sentence ("One day, ...", "Two of them").
+ *
+ * @param {{w: string, stop: boolean, cap: boolean}[]} arr - from headingWords
+ * @returns {string|null}
+ */
+function bareNumberHeading(arr) {
+  if (!arr.length) return null
+  let end = -1
+  for (let k = 0; k < Math.min(arr.length, BARE_NUMBER_MAX_WORDS); k++) {
+    const w = arr[k].w
+    if (!(w in NUMBER_WORDS) && !BARE_NUMBER_WORD_RE.test(w)) return null
+    if (arr[k].stop) {
+      end = k
+      break
+    }
+  }
+  if (end < 0 || arr[end].w === 'and' || arr[0].w === 'and' || arr[0].w === 'hundred') return null
+  // digits stand alone ("84."); "2 3." is not one number
+  if (arr.slice(0, end + 1).some((x) => /^\d/.test(x.w)) && end !== 0) return null
+  // the clause has to be the whole number (spokenNumberAt reads it and nothing is left over)
+  const n = spokenNumberAt(arr, 0)
+  if (!n || n > 399) return null
+  // "1967." is a year, not a chapter number (digits only up to 3 digits, see BARE_NUMBER_WORD_RE)
+  return `Chapter ${n}`
+}
+
 /** "End of chapter two", "the end of part one": a heading word right after these closes the previous chapter */
 const HEARD_CLOSING = new Set(['of', 'end'])
 
@@ -227,6 +263,9 @@ const HEARD_CLOSING = new Set(['of', 'end'])
  */
 function heardHeading(after) {
   const arr = headingWords(after)
+  // a sentence of its own: "One." / "84:" / the whole clip; "Seven, she said" is speech
+  const bare = /^[\s"“]*[A-Za-z0-9][A-Za-z0-9 \-–']*?(?:[.:!?]|\s*$)/.test(String(after || '')) ? bareNumberHeading(arr) : null
+  if (bare) return bare
   const limit = Math.min(arr.length, HEARD_MAX_LEAD_WORDS)
   for (let i = 0; i < limit; i++) {
     const w = arr[i].w
@@ -452,6 +491,47 @@ function assessSpeech(title, before, after) {
   return { before: before.slice(0, MAX_TEXT), after: after.slice(0, MAX_TEXT), heading, late, early, heard, expected }
 }
 
+/** Words of the before clip that anchor a context clip (textAfterAnchor) */
+const ANCHOR_WORDS = 3
+
+/**
+ * The part of a context clip that comes after the speech the start's before clip ended with. A clip that starts in
+ * the previous sentence keeps Whisper from dropping a short heading after the pause ("...sex at all. 36. After lunch"
+ * where a clip from inside the pause only gives "After lunch"); the text after the last ANCHOR_WORDS words of `before`
+ * is what follows the start.
+ *
+ * @param {string} context - transcript of a clip that starts before the pause
+ * @param {string} before - transcript of the clip before the start
+ * @returns {string|null} null when the anchor is not found
+ */
+function textAfterAnchor(context, before) {
+  const norm = (w) =>
+    w
+      .toLowerCase()
+      .replace(/[’']/g, '')
+      .replace(/[^a-z0-9]+/g, '')
+  const anchor = words(before).map(norm).filter(Boolean).slice(-ANCHOR_WORDS)
+  if (anchor.length < ANCHOR_WORDS) return null
+  const raw = words(context)
+  const n = raw.map(norm)
+  for (let j = n.length - 1; j >= ANCHOR_WORDS - 1; j--) {
+    let k = 0
+    let p = j
+    // empty normalised words (a lone dash) are skipped
+    while (k < ANCHOR_WORDS && p >= 0) {
+      if (!n[p]) {
+        p--
+        continue
+      }
+      if (n[p] !== anchor[ANCHOR_WORDS - 1 - k]) break
+      k++
+      p--
+    }
+    if (k === ANCHOR_WORDS) return raw.slice(j + 1).join(' ')
+  }
+  return null
+}
+
 /**
  * Snap verifier backed by the chapterbot sidecar (see chapterSnapRunner's verifier seam).
  *
@@ -543,5 +623,6 @@ module.exports = {
   isHeadingExpected,
   heardHeading,
   assessSpeech,
+  textAfterAnchor,
   createVerifier
 }

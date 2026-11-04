@@ -45,7 +45,13 @@ describe('chapterbotSpeech', () => {
       ['Chapter I It began.', 'Chapter 1'],
       ['Part V', 'Part 5'],
       ['Chapter One. Two days later.', 'Chapter 1'],
-      ['Chapter one hundred twenty one.', 'Chapter 121']
+      ['Chapter one hundred twenty one.', 'Chapter 121'],
+      // Peck & Peck: the narrator reads the number alone
+      ["One. I've been called a thief, a rebel, an upstart", 'Chapter 1'],
+      ['84. As you know, I am an identical twin', 'Chapter 84'],
+      ['Twenty-one. The rain came back.', 'Chapter 21'],
+      ['One hundred and two. The end.', 'Chapter 102'],
+      ['Seven!', 'Chapter 7']
     ]
     for (const [after, heard] of fixtures) {
       it(`hears "${heard}" in "${after}"`, () => {
@@ -66,6 +72,13 @@ describe('chapterbotSpeech', () => {
       ['the pronoun I after a heading word', 'Part I was afraid of the dark.'],
       ['number words it cannot read', 'chapter one thousand'],
       ['number words run together', 'Chapter twenty twenty'],
+      ['a number that runs into the sentence', 'One day she left.'],
+      ['a number of things', 'Two of them stayed behind.'],
+      ['a year', '1967. The summer of love.'],
+      ['the pronoun I first', "I. I've been called a thief"],
+      ['two numbers', '2 3. Go.'],
+      ['a bare number later in the clip', 'She waited. Three. Then nothing.'],
+      ['a number with a comma', 'Seven, she said nothing.'],
       ['not a string', undefined]
     ]
     for (const [name, after] of misses) {
@@ -73,6 +86,18 @@ describe('chapterbotSpeech', () => {
         expect(heardHeading(after)).to.equal(null)
       })
     }
+  })
+
+  describe('textAfterAnchor', () => {
+    it('cuts a context clip after the words the before clip ended with (Peck & Peck at 24059 s)', () => {
+      const before = 'sex with people named Moonstar. In fact, I wasn’t having sex at all.'
+      expect(chapterbotSpeech.textAfterAnchor("In fact, I wasn't having sex at all. 36. After lunch, how...", before)).to.equal('36. After lunch, how...')
+      expect(heardHeading(chapterbotSpeech.textAfterAnchor("In fact, I wasn't having sex at all. 36. After lunch", before))).to.equal('Chapter 36')
+      // the last occurrence counts
+      expect(chapterbotSpeech.textAfterAnchor('sex at all. Then sex at all. 37. Next', before)).to.equal('37. Next')
+      expect(chapterbotSpeech.textAfterAnchor('Something else entirely.', before)).to.equal(null)
+      expect(chapterbotSpeech.textAfterAnchor('anything', 'too short')).to.equal(null)
+    })
   })
 
   describe('tokenMatch', () => {
