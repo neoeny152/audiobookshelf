@@ -375,6 +375,20 @@ describe('chapterbotSpeech', () => {
         expected: { heading: false }
       },
       {
+        name: 'the list number of the title read out (Six of Crows "5. Kaz", Whisper writes "Caz")',
+        title: '5. Kaz',
+        before: 'and the harbor went quiet.',
+        after: '5. Caz Caz followed East Stave toward the harbor',
+        expected: { heading: true, heard: 'Chapter 5' }
+      },
+      {
+        name: 'a bare number heard at a title of another number is another heading',
+        title: 'Chapter 3',
+        before: 'she said.',
+        after: 'One. I have been called a thief.',
+        expected: { heading: false, heard: 'Chapter 1' }
+      },
+      {
         name: 'nothing heard',
         title: 'Chapter 9',
         before: '',

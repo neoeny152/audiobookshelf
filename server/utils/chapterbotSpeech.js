@@ -479,7 +479,9 @@ function assessSpeech(title, before, after) {
     isHeadingTitle
   )
   // many narrators read "Chapter 2: Allison" as "2. Allison": the chapter's number alone, as the first word, counts too
-  const numberFirst = tt[0] === 'chapter' && /^\d+$/.test(tt[1] || '') && afterTok[0] === tt[1]
+  // so does the list number of "5. Kaz" read as "5. Caz" (Whisper spells the name differently)
+  const listNumber = String(title || '').match(/^\s*0*(\d+)\.\s*\S/)
+  const numberFirst = (tt[0] === 'chapter' && /^\d+$/.test(tt[1] || '') && afterTok[0] === tt[1]) || (!!listNumber && afterTok[0] === listNumber[1])
   const heading = ((keyAt >= 0 && keyAt <= 5) || numberFirst) && !early
 
   // a start flagged LATE or EARLY is not where the speech check listened for, so what it heard there may be the
