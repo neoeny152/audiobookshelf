@@ -116,6 +116,12 @@ describe('autoPipeline chapterPlan', () => {
       // input untouched
       expect(data.chapters).to.have.length(4)
     })
+
+    it('keeps the milliseconds of the debranded starts (Peck & Peck: Audible minus 3.970 s)', () => {
+      const out = plan.removeBranding(audible({ starts: [0, 46694, 73118], runtimeMs: 200000, intro: 3970, outro: 4945 }))
+      expect(out.chapters.map((c) => c.startOffsetMs)).to.deep.equal([0, 42724, 69148])
+      expect(plan.audibleToChapters(out, 191).map((c) => c.start)).to.deep.equal([0, 42.724, 69.148])
+    })
   })
 
   describe('pickAudibleSource', () => {
@@ -232,6 +238,134 @@ describe('autoPipeline chapterPlan', () => {
       named.chapters.forEach((c, i) => (c.title = `The ${i}`))
       expect(plan.evaluatePolicy({ source: 'aligned', snap: named }).failing).to.have.length(4)
       expect(plan.hasPlaceholderTitles([{ title: 'Chapter 1' }, { title: 'Chapter 2' }, { title: 'Prologue' }])).to.equal(false)
+    })
+  })
+
+  describe('titles from the speech (retitleFromSpeech, applyRetitle)', () => {
+    const speech = (over = {}) => ({ heading: false, late: false, early: false, heard: null, expected: true, before: '', after: '', ...over })
+    /**
+     * Peck & Peck in small: credits and front matter counted as "Chapter 1" and "Chapter 2", the narrator reads "One."
+     * from Audible's "Chapter 3", then end credits and a bonus interview.
+     */
+    function peck({ chapters = 12, silent = [], heardOver = {} } = {}) {
+      const rows = []
+      for (let i = 0; i < chapters; i++) {
+        const n = i - 1
+        let s = null
+        if (i === 1) s = speech({ after: 'Peck to Pierce to Kiss' })
+        else if (i > 1 && i < chapters - 2) s = speech(silent.includes(i) ? { after: 'After lunch, Howard went down.' } : { heard: `Chapter ${n}`, after: `${n}. I have been called a thief.` })
+        else if (i === chapters - 2) s = speech({ before: 'I rest my case.', after: 'Peck and Peck' })
+        else if (i === chapters - 1) s = speech({ before: 'Peck and Peck, a novel, is available in print from Scribner.', after: 'And now an exclusive interview between the author and a friend.' })
+        if (heardOver[i]) s = { ...s, ...heardOver[i] }
+        rows.push({ index: i, title: `Chapter ${i + 1}`, proposedStart: i === 0 ? 0 : i === 1 ? 42.7 : 69 + (i - 2) * 600, confidence: 'high', reason: 'inside-pause', speech: s })
+      }
+      return rows
+    }
+    const T = 69 + 12 * 600
+
+    it('renumbers by the offset, names the credits, front and back matter', () => {
+      const result = plan.retitleFromSpeech(peck(), T)
+      expect(result.offset).to.equal(2)
+      const to = Object.fromEntries(result.rows.map((r) => [r.index, [r.to, r.confident, r.why]]))
+      expect(to[0]).to.deep.equal(['Opening Credits', true, 'front-matter'])
+      expect(to[1]).to.deep.equal(['Front Matter', true, 'front-matter'])
+      expect(to[2]).to.deep.equal(['Chapter 1', true, 'heard'])
+      expect(to[9]).to.deep.equal(['Chapter 8', true, 'heard'])
+      expect(to[10]).to.deep.equal(['End Credits', true, 'back-matter'])
+      expect(to[11]).to.deep.equal(['Bonus Material', true, 'back-matter'])
+    })
+
+    it('a start with no number heard between two on the offset is renumbered but its start stays unconfirmed', () => {
+      const { snap, retitle } = plan.applyRetitle({ complete: true, stats: {}, chapters: peck({ silent: [5] }), proposedChapters: peck({ silent: [5] }).map((c) => ({ title: c.title, start: c.proposedStart, end: 0 })) }, T)
+      expect(retitle.rows.find((r) => r.index === 5)).to.include({ to: 'Chapter 4', confident: true, why: 'renumbered' })
+      expect(snap.proposedChapters.map((c) => c.title).slice(0, 4)).to.deep.equal(['Opening Credits', 'Front Matter', 'Chapter 1', 'Chapter 2'])
+      const ev = plan.evaluatePolicy({ source: 'aligned', snap })
+      expect(ev.blockers).to.deep.equal([])
+      expect(ev.failing).to.deep.equal([{ index: 5, why: ['heading-not-heard'] }])
+    })
+
+    it('every start confirmed: applies without review', () => {
+      const chapters = peck()
+      const { snap } = plan.applyRetitle({ complete: true, stats: {}, chapters, proposedChapters: chapters.map((c) => ({ title: c.title, start: c.proposedStart, end: 0 })) }, T)
+      expect(plan.evaluatePolicy({ source: 'aligned', snap })).to.deep.equal({ apply: true, blockers: [], failing: [] })
+    })
+
+    it('a heard number off the offset and unrecognised back matter are suggestions for review only', () => {
+      // 24 chapters: 19 of the 20 heard numbers on the offset is enough (90 %)
+      const chapters = peck({ chapters: 24, heardOver: { 6: { heard: 'Chapter 9', after: '9. Later.' }, 22: { after: 'The rain came back.', before: '' }, 23: { before: '', after: 'And then she left.' } } })
+      const { snap, retitle, suggested } = plan.applyRetitle({ complete: true, stats: {}, chapters, proposedChapters: chapters.map((c) => ({ title: c.title, start: c.proposedStart, end: 0 })) }, 69 + 24 * 600)
+      expect(retitle.offset).to.equal(2)
+      expect(retitle.rows.find((r) => r.index === 6)).to.include({ to: 'Chapter 9', confident: false, why: 'heard-disagrees' })
+      expect(retitle.rows.find((r) => r.index === 22)).to.include({ to: 'Chapter 21', confident: false, why: 'renumbered-edge' })
+      // not confident: the chapter keeps its title, the review gets the suggestion
+      expect(snap.proposedChapters[6].title).to.equal('Chapter 7')
+      expect(suggested[6].title).to.equal('Chapter 9')
+      const why = Object.fromEntries(plan.evaluatePolicy({ source: 'aligned', snap }).failing.map((f) => [f.index, f.why]))
+      expect(why[6]).to.deep.equal(['heading-not-heard', 'heard-other-heading', 'title-unconfirmed'])
+      expect(why[22]).to.deep.equal(['heading-not-heard', 'title-unconfirmed'])
+      expect(why[23]).to.deep.equal(['heading-not-heard', 'title-unconfirmed'])
+      // one heard number in eight off the offset is too many
+      const eight = peck({ heardOver: { 6: { heard: 'Chapter 9', after: '9. Later.' } } })
+      expect(plan.retitleFromSpeech(eight, T)).to.equal(null)
+    })
+
+    it('a long untitled first section may be a prologue: suggestion only', () => {
+      const chapters = peck()
+      chapters[1].proposedStart = 400
+      expect(plan.retitleFromSpeech(chapters, T).rows.find((r) => r.index === 0)).to.include({ to: 'Prologue', confident: false })
+    })
+
+    it('nothing to do: real titles, titles that match the speech, too few or disagreeing numbers', () => {
+      const named = peck().map((c, i) => ({ ...c, title: `The ${i}` }))
+      expect(plan.retitleFromSpeech(named, T)).to.equal(null)
+      // the narrator's numbers match the positions
+      const matching = peck().map((c, i) => ({ ...c, speech: i > 0 ? speech({ heading: true, heard: `Chapter ${i + 1}` }) : null }))
+      expect(plan.retitleFromSpeech(matching, T)).to.equal(null)
+      // only two numbers heard
+      const few = peck().map((c, i) => ({ ...c, speech: i === 3 || i === 4 ? c.speech : speech() }))
+      expect(plan.retitleFromSpeech(few, T)).to.equal(null)
+      // numbers all over the place
+      const mixed = peck().map((c, i) => ({ ...c, speech: i > 1 ? speech({ heard: `Chapter ${(i * 7) % 5}` }) : c.speech }))
+      expect(plan.retitleFromSpeech(mixed, T)).to.equal(null)
+      // LATE or EARLY heard numbers do not count
+      expect(
+        plan.retitleFromSpeech(
+          peck().map((c) => ({ ...c, speech: c.speech && { ...c.speech, late: true } })),
+          T
+        )
+      ).to.equal(null)
+    })
+
+    it('bare number titles ("1".."N") are placeholders too', () => {
+      const bare = peck().map((c, i) => ({ ...c, title: String(i + 1) }))
+      expect(plan.hasPlaceholderTitles(bare)).to.equal(true)
+      expect(plan.retitleFromSpeech(bare, T).offset).to.equal(2)
+      expect(plan.placeholderNumber('Chapter 03')).to.equal(3)
+      expect(plan.placeholderNumber('Chapter 3: The Rain')).to.equal(null)
+    })
+
+    it('recheck targets: starts in a pause with no heading heard, listened to again from the previous sentence', () => {
+      const s = (over) => speech({ before: 'I was not having sex at all.', ...over })
+      const chapters = [
+        { index: 0, proposedStart: 0, speech: null },
+        { index: 1, proposedStart: 100, pause: { start: 98, end: 101.5 }, speech: s() },
+        { index: 2, proposedStart: 200, pause: { start: 198, end: 201.5 }, speech: s({ heading: true }) },
+        { index: 3, proposedStart: 300, pause: { start: 298, end: 301.5 }, speech: s({ heard: 'Chapter 9' }) },
+        { index: 4, proposedStart: 400, pause: { start: 390, end: 400.3 }, speech: s() },
+        { index: 5, proposedStart: 500, pause: { start: 498, end: 501.5 }, speech: s({ late: true }) },
+        { index: 6, proposedStart: 600, pause: { start: 598, end: 601.5 }, speech: s({ expected: false }) },
+        { index: 7, proposedStart: 700, pause: { start: 698, end: 701.5 }, speech: s({ recheckAt: 695.5 }) },
+        { index: 8, proposedStart: 800, speech: s() },
+        { index: 9, proposedStart: 900, pause: { start: 898, end: 901.5 }, speech: s({ before: 'Silence.' }) },
+        { index: 10, proposedStart: 1000, pause: { start: 998, end: 1001.5 }, speech: s(), retitle: { why: 'back-matter' } }
+      ]
+      // index 4: a 10 s pause leaves no room for the heading in the clip
+      expect(plan.recheckTargets({ chapters })).to.deep.equal([{ index: 1, at: 95.5 }])
+      const first = speech({ after: 'Poetry is problematic.' })
+      expect(plan.acceptRecheck(first, speech({ heading: true, heard: 'Chapter 83', after: '83. Poetry' }), 101.2)).to.include({ heading: true, heard: 'Chapter 83', recheckAt: 101.2 })
+      expect(plan.acceptRecheck(first, speech({ after: 'Poetry' }), 101.2)).to.include({ after: 'Poetry is problematic.', recheckAt: 101.2 })
+      expect(plan.acceptRecheck(first, speech({ heading: true, early: true }), 101.2)).to.include({ after: 'Poetry is problematic.', recheckAt: 101.2 })
+      expect(plan.acceptRecheck(first, null, 101.2)).to.include({ recheckAt: 101.2 })
     })
   })
 

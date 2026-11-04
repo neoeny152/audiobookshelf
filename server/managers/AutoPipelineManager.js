@@ -1236,6 +1236,53 @@ class AutoPipelineManager extends EventEmitter {
   }
 
   /**
+   * Listen again with a clip that starts in the previous sentence, at starts where no heading was heard
+   * (chapterPlan.recheckTargets): Whisper drops a short first word ("36.") after a second or two of silence. The part
+   * after the words the before clip ended with is assessed (chapterbotSpeech.textAfterAnchor). Titles are the ones the
+   * chapters would get (with titles from the speech), so a renumbered "Chapter 36" is checked as such. Verdicts are
+   * merged into `speech` (chapterPlan.acceptRecheck); a busy or failing sidecar leaves the first verdicts as they are.
+   *
+   * @returns {Promise<{rechecked: number, confirmed: number}>}
+   */
+  async runHeadingRecheck({ snap, timeline, speech, T }) {
+    const pre = chapterPlan.applyRetitle(this.mergeSpeech(snap, speech), T)
+    const targets = chapterPlan.recheckTargets(pre.snap)
+    if (!targets.length) return { rechecked: 0, confirmed: 0 }
+    const titles = (pre.suggested || pre.snap.proposedChapters).map((c) => c.title)
+    let files
+    try {
+      files = this.speechClient.mapFiles(timeline)
+    } catch {
+      return { rechecked: 0, confirmed: 0 }
+    }
+    let confirmed = 0
+    let rechecked = 0
+    // small batches, like the speech check (chapterbotSpeech.BATCH_SIZE)
+    for (let k = 0; k < targets.length; k += chapterbotSpeech.BATCH_SIZE) {
+      const chunk = targets.slice(k, k + chapterbotSpeech.BATCH_SIZE)
+      let results
+      try {
+        ;({ results } = await this.speechClient.verify({ files, starts: chunk.map((t) => t.at), beforeSec: 1, afterSec: chapterPlan.RECHECK_CLIP_SEC, signal: null, timeoutMs: this.timing.speechChunkDeadlineMs }))
+      } catch (error) {
+        Logger.warn(`[AutoPipeline] Heading recheck stopped: ${error.message}`)
+        break
+      }
+      for (const t of chunk) {
+        const r = (results || []).find((x) => Math.abs(x.start - t.at) < 0.001)
+        const first = speech[String(t.index)]
+        if (!r || !first?.speech) continue
+        rechecked++
+        const rest = chapterbotSpeech.textAfterAnchor(r.after, first.speech.before)
+        const verdict = rest === null ? null : chapterbotSpeech.assessSpeech(titles[t.index], first.speech.before, rest)
+        const kept = chapterPlan.acceptRecheck(first.speech, verdict, t.at)
+        if (kept.heading === true || kept.heard) confirmed++
+        speech[String(t.index)] = { ...first, speech: kept }
+      }
+    }
+    return { rechecked, confirmed }
+  }
+
+  /**
    * The snap response with the speech verdicts filled in (speech never moves a start; it may only lower confidence).
    */
   mergeSpeech(snap, speech) {
@@ -1343,11 +1390,16 @@ class AutoPipelineManager extends EventEmitter {
     }
 
     const evaluateAndFinish = async (speechNote) => {
-      const merged = this.mergeSpeech(analysis.snap, analysis.speech)
+      // placeholder titles offset against the spoken numbers: titles from the speech (confident ones only; the rest
+      // are suggestions in the review)
+      const { snap: merged, retitle, suggested } = chapterPlan.applyRetitle(this.mergeSpeech(analysis.snap, analysis.speech), T)
       const evaluation = chapterPlan.evaluatePolicy({ source: source.kind, snap: merged, extra: [...extra, ...(speechNote ? [speechNote] : [])] })
       const proposed = plainChapters(merged.proposedChapters)
+      const forReview = suggested ? plainChapters(suggested) : proposed
       const summary = chapterPlan.summarizeFailing(evaluation)
-      const base = { ...keep, current: kind, source, diffSec: source.diffSec ?? null, count: proposed.length, failing: evaluation.failing, blockers: evaluation.blockers }
+      const retitled = retitle ? { offset: retitle.offset, titles: retitle.rows.filter((r) => r.confident).length, suggested: retitle.rows.filter((r) => !r.confident).length } : null
+      const base = { ...keep, current: kind, source, diffSec: source.diffSec ?? null, count: proposed.length, failing: evaluation.failing, blockers: evaluation.blockers, ...(retitled ? { retitled } : {}) }
+      if (retitled) this.log(state, 'chapters', `titles from the speech: the list numbers are ${retitled.offset} ahead of the spoken ones; ${retitled.titles} titles changed, ${retitled.suggested} suggested for review`)
       this.log(state, 'chapters', `${evaluation.apply ? 'passes' : 'fails'} the apply policy (${merged.chapters.length} chapters, moved ${merged.stats?.moved ?? '?'}${summary ? `; ${summary}` : ''})`)
 
       if (!evaluation.apply) {
@@ -1369,7 +1421,7 @@ class AutoPipelineManager extends EventEmitter {
             }
           }
         }
-        await this.store.saveProposal(libraryItem.id, { libraryItemId: libraryItem.id, createdAt: this.now(), dryRun: !!state.dryRun, fingerprint, source, diffSec: source.diffSec ?? null, snap: merged, failing: evaluation.failing, blockers: evaluation.blockers, proposedChapters: proposed, currentChapters: applied ? partial : current })
+        await this.store.saveProposal(libraryItem.id, { libraryItemId: libraryItem.id, createdAt: this.now(), dryRun: !!state.dryRun, fingerprint, source, diffSec: source.diffSec ?? null, snap: merged, failing: evaluation.failing, blockers: evaluation.blockers, proposedChapters: forReview, currentChapters: applied ? partial : current, ...(retitled ? { retitled } : {}) })
         await this.store.removeAnalysis(libraryItem.id).catch(() => {})
         if (!partial) {
           state.chapters = { ...base, result: 'needs-review', reason: summary }
@@ -1430,6 +1482,12 @@ class AutoPipelineManager extends EventEmitter {
       this.log(state, 'chapters', `chapterbot ${busy ? 'busy' : 'unavailable'}: ${unchecked.length} chapters not speech checked, retry ${analysis.speechTries} in ${Math.round(wait / 1000)}s`)
       this.queued(state, 'chapters', `chapterbot busy, speech check retry ${analysis.speechTries} of ${backoff.length}`, wait)
       return this.save(state)
+    }
+    if (!analysis.rechecked) {
+      const { rechecked, confirmed } = await this.runHeadingRecheck({ snap: analysis.snap, timeline, speech: analysis.speech, T })
+      analysis.rechecked = true
+      await this.store.saveAnalysis(libraryItem.id, analysis)
+      if (rechecked) this.log(state, 'chapters', `listened again closer to the speech at ${rechecked} starts without a heading: ${confirmed} heard one`)
     }
     return evaluateAndFinish(null)
   }

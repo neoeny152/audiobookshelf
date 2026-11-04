@@ -702,6 +702,59 @@ describe('AutoPipelineManager', () => {
       expect(fs.existsSync(Path.join(root, id, 'analysis.json'))).to.equal(false)
     })
 
+    it('placeholder titles one ahead of the spoken numbers: titles from the speech, a dropped number heard in a context clip', async () => {
+      // Peck & Peck: Audible counts the opening credits as "Chapter 1", the narrator reads "One." at Audible's "Chapter 2"
+      const starts = [0, 120, 1500, 2300, 3200]
+      pauses = starts.slice(1).map((t) => [t - 2, t + 1])
+      bookFinder.chapters = audibleChapters({ starts, titles: starts.map((_, i) => `Chapter ${i + 1}`) })
+      const spoken = { 120: 'One. I have been called a thief.', 1500: 'Two. In the spring.', 2295.5: 'and so it ended. Three. The next day.', 3200: 'Four. Career week.' }
+      speechClient.verify = sinon.spy(async ({ starts: asked }) => ({
+        model: 'fake',
+        // Whisper drops the number after the silence at 2300; a clip from the previous sentence has it
+        results: asked.map((start) => ({ start, before: 'and so it ended.', after: spoken[start] || (Math.abs(start - 2300) < 0.01 ? 'The next day.' : 'Something else entirely.') }))
+      }))
+      const id = await createItem({ asin: ASIN })
+      await addItems([id])
+      await runAll()
+
+      const state = stateOf(id)
+      expect(state.chapters).to.include({ result: 'applied', count: 5 })
+      expect(state.chapters.retitled).to.deep.equal({ offset: 1, titles: 5, suggested: 0 })
+      const li = await getItem(id)
+      expect(li.media.chapters.map((c) => [c.title, c.start])).to.deep.equal([
+        ['Opening Credits', 0],
+        ['Chapter 1', 120],
+        ['Chapter 2', 1500],
+        ['Chapter 3', 2300],
+        ['Chapter 4', 3200]
+      ])
+      // one speech check, then a second listen for 2300 only, from 2.5 s before its pause
+      expect(speechClient.verify.callCount).to.equal(2)
+      expect(speechClient.verify.secondCall.args[0]).to.include({ beforeSec: 1, afterSec: 12 })
+      expect(speechClient.verify.secondCall.args[0].starts).to.deep.equal([2295.5])
+    })
+
+    it('placeholder titles whose offset is not confirmed at a start go to review with the suggested titles', async () => {
+      const starts = [0, 120, 1500, 2300, 3200]
+      pauses = starts.slice(1).map((t) => [t - 2, t + 1])
+      bookFinder.chapters = audibleChapters({ starts, titles: starts.map((_, i) => `Chapter ${i + 1}`) })
+      // the last section has no number and no credits: the offset number is only a suggestion
+      const spoken = { 120: 'One. I have been called a thief.', 1500: 'Two. In the spring.', 2300: 'Three. The next day.' }
+      speechClient.verify = sinon.spy(async ({ starts: asked }) => ({ model: 'fake', results: asked.map((start) => ({ start, before: 'and so it ended.', after: spoken[start] || 'Something else entirely.' })) }))
+      const id = await createItem({ asin: ASIN })
+      await addItems([id])
+      await runAll()
+
+      const state = stateOf(id)
+      expect(state).to.include({ status: 'needs-review' })
+      expect(state.chapters.failing).to.deep.equal([{ index: 4, why: ['heading-not-heard', 'title-unconfirmed'] }])
+      // the confirmed titles are applied, the last one keeps its title and start until the review
+      const li = await getItem(id)
+      expect(li.media.chapters.map((c) => c.title)).to.deep.equal(['Opening Credits', 'Chapter 1', 'Chapter 2', 'Chapter 3', 'Chapter 5'])
+      const proposal = await manager.getProposal(id)
+      expect(proposal.proposedChapters.map((c) => c.title)).to.deep.equal(['Opening Credits', 'Chapter 1', 'Chapter 2', 'Chapter 3', 'Chapter 4'])
+    })
+
     it('gives up after 6 tries: needs review, speech check unavailable', async () => {
       speech.busyCalls = 100
       const id = await createItem()

@@ -118,9 +118,10 @@ function removeBranding(data) {
       next.startOffsetMs = i * 1000
       next.startOffsetSec = i
     } else {
+      // milliseconds kept: the client floors to whole seconds, which put every start up to 1 s early (Peck & Peck's
+      // embedded chapters are exactly Audible minus the intro, to the millisecond)
       next.startOffsetMs -= introDuration
       next.startOffsetSec = Math.floor(next.startOffsetMs / 1000)
-      next.startOffsetMs = next.startOffsetSec * 1000
     }
     return next
   })
@@ -207,7 +208,228 @@ function audioFingerprint(audioFiles) {
  * @returns {boolean}
  */
 function hasPlaceholderTitles(chapters) {
-  return chapters.length > 2 && chapters.every((c, i) => typeof c.title === 'string' && c.title.trim().toLowerCase() === `chapter ${i + 1}`)
+  return chapters.length > 2 && chapters.every((c, i) => placeholderNumber(c.title) === i + 1)
+}
+
+/** "Chapter 3", "Chapter 03", "3", "003": the number of a title that is only a number (with or without "Chapter") */
+const PLACEHOLDER_TITLE_RE = /^\s*(?:chapter\s*)?0*(\d{1,4})\s*$/i
+
+/**
+ * @param {string} title
+ * @returns {number|null}
+ */
+function placeholderNumber(title) {
+  const m = typeof title === 'string' ? title.match(PLACEHOLDER_TITLE_RE) : null
+  return m ? Number(m[1]) : null
+}
+
+/** Front matter before the first numbered chapter is at most this long (credits, dedication, epigraph) */
+const FRONT_MATTER_MAX_SEC = 5 * 60
+/** Heard numbers that agree on one offset: at least this share of the heard numbers, and of all the chapters, half */
+const RETITLE_MIN_AGREE = 0.9
+/** Spoken credits, at the start of a section or at its end (the next start's before clip) */
+const CREDITS_RE = /\b(read by|narrated by|performed by|produced by|production|copyright|this has been|you('ve| have) been listening|available in print|audible studios)\b/i
+/** Back matter, in the first words of a section */
+const BACK_MATTER = [
+  { re: /\bafterword\b/i, title: 'Afterword' },
+  { re: /\b(author'?s note|a note from the author)\b/i, title: "Author's Note" },
+  { re: /\backnowledge?ments?\b/i, title: 'Acknowledgments' },
+  { re: /\b(interview|in conversation|conversation (with|between)|bonus)\b/i, title: 'Bonus Material' }
+]
+const BACK_MATTER_LEAD_WORDS = 15
+
+/** The chapter number the speech check heard at a start ("Chapter 12", also a bare "Twelve." read out alone) */
+function heardNumber(c) {
+  const s = c?.speech
+  if (!s || s.late || s.early || typeof s.heard !== 'string') return null
+  const m = s.heard.match(/^Chapter (\d+)$/)
+  return m ? Number(m[1]) : null
+}
+
+function leadWords(text, n) {
+  return String(text || '')
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, n)
+    .join(' ')
+}
+
+/**
+ * Titles from the spoken headings, for placeholder titles ("Chapter 1".."Chapter N" or "1".."N" by position) whose
+ * numbers are consistently offset against what the narrator says. Audible (and the m4b copied from it) often counts
+ * the opening credits and front matter as chapters: in Peck & Peck "Chapter 3" is where the narrator says "One.".
+ *
+ * Only when the heard numbers agree on one offset k = position - spoken number (k != 0) at RETITLE_MIN_AGREE of the
+ * starts where a number was heard, and at half the chapters or more. Then, per chapter:
+ * - heard number on the offset: "Chapter n" (confident, 'heard')
+ * - heard number off the offset: suggestion only ('heard-disagrees'; a start or a title is wrong there)
+ * - nothing heard between two starts on the offset: renumbered by the offset (confident, 'renumbered'; the start
+ *   itself is still unconfirmed, see evaluatePolicy)
+ * - before the first numbered chapter with no number left (position - k < 1): front matter. The first section at
+ *   0 s is "Opening Credits", other short ones "Front Matter" (confident, 'front-matter'); one longer than
+ *   FRONT_MATTER_MAX_SEC may be an unannounced prologue: suggestion only
+ * - after the last numbered chapter: "End Credits" when credits are heard at its start or end, a back matter name
+ *   when its first words say so (confident, 'back-matter'); otherwise the offset number as a suggestion only
+ * - a named heading heard anywhere outside the run ("Prologue", "Epilogue") is used (confident, 'heard')
+ *
+ * @param {{index: number, title: string, proposedStart?: number, start?: number, speech?: Object}[]} chapters - snap
+ *   chapters with speech verdicts, in order
+ * @param {number} T - book duration in seconds
+ * @returns {{offset: number, rows: {index: number, from: string, to: string, confident: boolean, why: string}[]}|null}
+ *   null when the titles are not placeholders or the speech does not show one offset
+ */
+function retitleFromSpeech(chapters, T) {
+  if (!Array.isArray(chapters) || !hasPlaceholderTitles(chapters)) return null
+  const obs = []
+  chapters.forEach((c, i) => {
+    const n = i > 0 ? heardNumber(c) : null
+    if (n) obs.push({ i, k: i + 1 - n })
+  })
+  if (obs.length < 3) return null
+  const counts = new Map()
+  for (const o of obs) counts.set(o.k, (counts.get(o.k) || 0) + 1)
+  let k = null
+  let best = 0
+  for (const [key, n] of counts) {
+    if (n > best) {
+      best = n
+      k = key
+    }
+  }
+  if (k === 0 || best < RETITLE_MIN_AGREE * obs.length || best * 2 < chapters.length - 1) return null
+
+  const agree = obs.filter((o) => o.k === k)
+  const first = agree[0].i
+  const last = agree[agree.length - 1].i
+  const startOf = (c) => Number(c.proposedStart ?? c.start)
+  const endOf = (i) => (i + 1 < chapters.length ? startOf(chapters[i + 1]) : T)
+  const heardAt = new Map(obs.map((o) => [o.i, o.k]))
+  const rows = []
+  const add = (i, to, confident, why) => {
+    if (to !== chapters[i].title) rows.push({ index: chapters[i].index ?? i, from: chapters[i].title, to, confident, why })
+  }
+
+  for (let i = 0; i < chapters.length; i++) {
+    const c = chapters[i]
+    const n = i + 1 - k
+    const named = c.speech && !c.speech.late && !c.speech.early && typeof c.speech.heard === 'string' && !heardNumber(c) ? c.speech.heard : null
+    if (heardAt.has(i)) {
+      const spoken = i + 1 - heardAt.get(i)
+      if (heardAt.get(i) === k) add(i, `Chapter ${spoken}`, true, 'heard')
+      else add(i, `Chapter ${spoken}`, false, 'heard-disagrees')
+      continue
+    }
+    if (i > first && i < last) {
+      // between two starts on the offset; both nearest heard numbers have to be on it
+      let p = i - 1
+      while (p > first && !heardAt.has(p)) p--
+      let q = i + 1
+      while (q < last && !heardAt.has(q)) q++
+      const onOffset = heardAt.get(p) === k && heardAt.get(q) === k
+      add(i, named || `Chapter ${n}`, onOffset && !named ? true : !!named, named ? 'heard' : onOffset ? 'renumbered' : 'heard-disagrees')
+      continue
+    }
+    if (named) {
+      add(i, named, true, 'heard')
+      continue
+    }
+    if (i < first) {
+      if (n >= 1) add(i, `Chapter ${n}`, false, 'renumbered-edge')
+      else if (endOf(i) - startOf(c) > FRONT_MATTER_MAX_SEC) add(i, 'Prologue', false, 'front-matter-long')
+      else add(i, i === 0 && startOf(c) < 1 ? 'Opening Credits' : 'Front Matter', true, 'front-matter')
+      continue
+    }
+    // after the last numbered chapter
+    const next = chapters[i + 1]
+    const own = String(c.speech?.after || '')
+    const tail = String(next?.speech?.before || '')
+    const back = BACK_MATTER.find((b) => b.re.test(leadWords(own, BACK_MATTER_LEAD_WORDS)))
+    if (back) add(i, back.title, true, 'back-matter')
+    else if (CREDITS_RE.test(own) || CREDITS_RE.test(tail)) add(i, 'End Credits', true, 'back-matter')
+    else add(i, `Chapter ${n}`, false, 'renumbered-edge')
+  }
+  return { offset: k, rows }
+}
+
+/** A context clip starts this far before the pause a start sits in, in the previous sentence */
+const RECHECK_CONTEXT_SEC = 2.5
+/** ...and is this long; the pause has to end within it with room for a heading */
+const RECHECK_CLIP_SEC = 12
+const RECHECK_HEADING_ROOM_SEC = 3
+
+/**
+ * Starts to listen to again with a context clip. Whisper drops a short first word after a second or two of silence:
+ * at 24059 s in Peck & Peck a clip from the start gives "After lunch, Howard...", one from 24054 s gives "In fact, I
+ * wasn't having sex at all. 36. After lunch". So a start inside a pause where no heading was heard (and none of
+ * another chapter either) gets a clip from RECHECK_CONTEXT_SEC before the pause; chapterbotSpeech.textAfterAnchor cuts
+ * it after the words the before clip ended with. Front and back matter recognised from the speech are left alone. The
+ * start itself never moves.
+ *
+ * @param {Object} snap - merged snap response with speech (and retitle from applyRetitle)
+ * @returns {{index: number, at: number}[]}
+ */
+function recheckTargets(snap) {
+  const out = []
+  for (const c of snap?.chapters || []) {
+    const s = c.speech
+    if (c.index < 1 || !s || s.late || s.early || s.heading === true || s.expected === false || s.heard || s.recheckAt !== undefined) continue
+    if (c.retitle && (c.retitle.why === 'front-matter' || c.retitle.why === 'back-matter')) continue
+    if (
+      String(s.before || '')
+        .trim()
+        .split(/\s+/).length < 3
+    )
+      continue
+    const pauseStart = Number(c.pause?.start)
+    const pauseEnd = Number(c.pause?.end)
+    if (!Number.isFinite(pauseStart) || !Number.isFinite(pauseEnd)) continue
+    const at = round3(pauseStart - RECHECK_CONTEXT_SEC)
+    if (at < 1 || pauseEnd + RECHECK_HEADING_ROOM_SEC > at + RECHECK_CLIP_SEC) continue
+    out.push({ index: c.index, at })
+  }
+  return out
+}
+
+/**
+ * The speech verdict to keep after a recheck: the recheck's only when it heard a heading (the title's or another one)
+ * and is neither LATE nor EARLY; the first verdict otherwise. Marked with recheckAt either way, so it is not
+ * rechecked again.
+ *
+ * @param {Object} first - speech verdict at the start
+ * @param {Object|null} recheck - speech verdict at the recheck point
+ * @param {number} at
+ * @returns {Object}
+ */
+function acceptRecheck(first, recheck, at) {
+  if (recheck && !recheck.late && !recheck.early && (recheck.heading === true || recheck.heard)) return { ...recheck, recheckAt: at }
+  return { ...first, recheckAt: at }
+}
+
+/**
+ * Apply retitleFromSpeech to a merged snap response (a copy): confident titles replace the chapter and proposed
+ * titles, the others stay as they are and are marked as suggestions. Each changed chapter gets `retitle`.
+ *
+ * @param {Object} snap - merged snap response (chapters with speech, proposedChapters)
+ * @param {number} T
+ * @returns {{snap: Object, retitle: {offset: number, rows: Object[]}|null, suggested: {title: string, start: number, end: number}[]|null}}
+ *   suggested: the proposed chapters with the suggestions too, for the review
+ */
+function applyRetitle(snap, T) {
+  const retitle = snap && Array.isArray(snap.chapters) ? retitleFromSpeech(snap.chapters, T) : null
+  if (!retitle || !retitle.rows.length) return { snap, retitle: null, suggested: null }
+  const out = { ...snap, chapters: snap.chapters.map((c) => ({ ...c })), proposedChapters: (snap.proposedChapters || []).map((c) => ({ ...c })) }
+  const suggested = out.proposedChapters.map((c) => ({ ...c }))
+  for (const row of retitle.rows) {
+    const pos = out.chapters.findIndex((c) => c.index === row.index)
+    if (pos < 0) continue
+    out.chapters[pos].retitle = { from: row.from, to: row.to, confident: row.confident, why: row.why }
+    if (suggested[pos]) suggested[pos].title = row.to
+    if (row.confident) {
+      out.chapters[pos].title = row.to
+      if (out.proposedChapters[pos]) out.proposedChapters[pos].title = row.to
+    }
+  }
+  return { snap: out, retitle, suggested }
 }
 
 /**
@@ -218,7 +440,9 @@ function hasPlaceholderTitles(chapters) {
  * neither LATE nor EARLY and heard its heading (or does not expect one). A spoken heading heard where the title's was
  * not ("Chapter 5" at the start of "Chapter 4") is evidence of a wrong start, except with placeholder titles: when
  * most chapters hear a heading right at their start, the starts line up and only the titles differ ('titles-differ',
- * the review offers the heard ones).
+ * the review offers the heard ones). Chapters retitled from the speech first (applyRetitle) count as heard when their
+ * new title is what was heard, or front or back matter recognised from the speech; a renumbered chapter with no
+ * heading heard, and a suggested title that was not applied ('title-unconfirmed'), still need a look.
  *
  * @param {Object} params
  * @param {string} params.source - 'aligned' | 'near' | 'scanner'
@@ -234,7 +458,11 @@ function evaluatePolicy({ source, snap, extra = [] }) {
   if ((snap.stats?.failedSegments || 0) > 0) blockers.push('analysis-failed')
 
   const headingAtStart = (c) => !!c.speech?.heard && !c.speech.late && !c.speech.early
-  const titlesDiffer = hasPlaceholderTitles(snap.chapters) && snap.chapters.filter((c) => c.index > 0 && headingAtStart(c)).length * 2 >= snap.chapters.length - 1
+  // titles taken from the speech (applyRetitle): the heading the title now names was heard there, or the section is
+  // front or back matter recognised from its place and its speech. A renumbered start heard nothing: still unconfirmed
+  const retitled = snap.chapters.some((c) => c.retitle)
+  const titleFromSpeech = (c) => !!c.retitle?.confident && c.retitle.why !== 'renumbered'
+  const titlesDiffer = !retitled && hasPlaceholderTitles(snap.chapters) && snap.chapters.filter((c) => c.index > 0 && headingAtStart(c)).length * 2 >= snap.chapters.length - 1
   if (titlesDiffer) blockers.push('titles-differ')
 
   const failing = []
@@ -249,10 +477,11 @@ function evaluatePolicy({ source, snap, extra = [] }) {
       else {
         if (s.late) why.push('late')
         if (s.early) why.push('early')
-        if (!(s.heading === true || s.expected === false || (titlesDiffer && headingAtStart(c)))) why.push('heading-not-heard')
+        if (!(s.heading === true || s.expected === false || (titlesDiffer && headingAtStart(c)) || titleFromSpeech(c))) why.push('heading-not-heard')
       }
     }
-    if (c.speech && c.speech.heard && c.speech.heading === false && !titlesDiffer) why.push('heard-other-heading')
+    if (c.speech && c.speech.heard && c.speech.heading === false && !titlesDiffer && !titleFromSpeech(c)) why.push('heard-other-heading')
+    if (c.retitle && !c.retitle.confident) why.push('title-unconfirmed')
     if (why.length) failing.push({ index: c.index, why })
   }
   return { apply: !blockers.length && !failing.length, blockers, failing }
@@ -274,6 +503,7 @@ function summarizeFailing({ blockers = [], failing = [] }) {
     'no-speech-check': 'not speech checked',
     'not-analysed': 'not analysed',
     'analysis-failed': 'analysis failed',
+    'title-unconfirmed': 'title from the speech to confirm',
     'titles-differ': 'the titles differ from the spoken headings (the starts line up; use the heard titles)'
   }
   for (const f of failing) {
@@ -300,6 +530,12 @@ module.exports = {
   pickAudibleSource,
   audioFingerprint,
   hasPlaceholderTitles,
+  placeholderNumber,
+  retitleFromSpeech,
+  applyRetitle,
+  RECHECK_CLIP_SEC,
+  recheckTargets,
+  acceptRecheck,
   evaluatePolicy,
   summarizeFailing
 }
