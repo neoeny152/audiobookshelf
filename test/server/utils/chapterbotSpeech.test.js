@@ -384,6 +384,14 @@ describe('chapterbotSpeech', () => {
         expected: { heading: true, heard: 'Chapter 5' }
       },
       {
+        name: 'a number alone at front matter is not a heading heard (Whisper writes "2. Jim" for "To Jim")',
+        title: 'Dedication',
+        before: 'by Kelly Tager.',
+        after: '2. Jim Patterson For everything you taught me.',
+        expected: { heading: false, heard: null },
+        headingExpected: false
+      },
+      {
         name: 'another list number read out first is another chapter, even with the same name (The Last Flight)',
         title: '2. Claire, Monday, February 21',
         before: 'and so.',

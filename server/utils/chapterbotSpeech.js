@@ -259,13 +259,14 @@ const HEARD_CLOSING = new Set(['of', 'end'])
  * the previous chapter's closing line ("End of chapter two. Chapter three." -> "Chapter 3").
  *
  * @param {string} after - transcript of the clip after the start
+ * @param {{bare?: boolean}} [opts] - bare: false ignores a number read out alone
  * @returns {string|null}
  */
-function heardHeading(after) {
+function heardHeading(after, { bare = true } = {}) {
   const arr = headingWords(after)
   // a sentence of its own: "One." / "84:" / the whole clip; "Seven, she said" is speech
-  const bare = /^[\s"“]*[A-Za-z0-9][A-Za-z0-9 \-–']*?(?:[.:!?]|\s*$)/.test(String(after || '')) ? bareNumberHeading(arr) : null
-  if (bare) return bare
+  const bareHeard = bare && /^[\s"“]*[A-Za-z0-9][A-Za-z0-9 \-–']*?(?:[.:!?]|\s*$)/.test(String(after || '')) ? bareNumberHeading(arr) : null
+  if (bareHeard) return bareHeard
   const limit = Math.min(arr.length, HEARD_MAX_LEAD_WORDS)
   for (let i = 0; i < limit; i++) {
     const w = arr[i].w
@@ -488,9 +489,9 @@ function assessSpeech(title, before, after) {
 
   // a start flagged LATE or EARLY is not where the speech check listened for, so what it heard there may be the
   // neighbouring chapter ("End of chapter three. ... Chapter four.")
-  const heard = late || early ? null : heardHeading(after)
-
   const expected = isHeadingExpected(title)
+  // a number alone at a front or back matter start is more likely "To my..." heard as "2." than a chapter number
+  const heard = late || early ? null : heardHeading(after, { bare: expected })
 
   return { before: before.slice(0, MAX_TEXT), after: after.slice(0, MAX_TEXT), heading, late, early, heard, expected }
 }
