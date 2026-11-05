@@ -384,6 +384,13 @@ describe('chapterbotSpeech', () => {
         expected: { heading: true, heard: 'Chapter 5' }
       },
       {
+        name: 'another list number read out first is another chapter, even with the same name (The Last Flight)',
+        title: '2. Claire, Monday, February 21',
+        before: 'and so.',
+        after: '3. Clare. Tuesday, February 22nd.',
+        expected: { heading: false, heard: 'Chapter 3' }
+      },
+      {
         name: 'a bare number heard at a title of another number is another heading',
         title: 'Chapter 3',
         before: 'she said.',

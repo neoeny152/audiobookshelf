@@ -482,7 +482,9 @@ function assessSpeech(title, before, after) {
   // so does the list number of "5. Kaz" read as "5. Caz" (Whisper spells the name differently)
   const listNumber = String(title || '').match(/^\s*0*(\d+)\.\s*\S/)
   const numberFirst = (tt[0] === 'chapter' && /^\d+$/.test(tt[1] || '') && afterTok[0] === tt[1]) || (!!listNumber && afterTok[0] === listNumber[1])
-  const heading = ((keyAt >= 0 && keyAt <= 5) || numberFirst) && !early
+  // ...and another number read out first is another chapter, whatever the name after it ("3. Clare" is not "2. Claire")
+  const otherNumberFirst = !!listNumber && /^\d+$/.test(afterTok[0] || '') && afterTok[0] !== listNumber[1] && !!heardHeading(after)
+  const heading = ((keyAt >= 0 && keyAt <= 5) || numberFirst) && !early && !otherNumberFirst
 
   // a start flagged LATE or EARLY is not where the speech check listened for, so what it heard there may be the
   // neighbouring chapter ("End of chapter three. ... Chapter four.")

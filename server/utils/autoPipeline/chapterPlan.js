@@ -302,6 +302,8 @@ function leadWords(text, n) {
  *   FRONT_MATTER_MAX_SEC may be an unannounced prologue: suggestion only
  * - after the last confirmed start: "End Credits" when credits are heard at its start or end, a back matter name when
  *   its first words say so (confident, 'back-matter'); otherwise the shifted title as a suggestion only
+ * - a front or back matter title the shift moves to a short section at the edges ("Dedication", "Acknowledgments"):
+ *   taken as it is (confident; narrators often do not read these out)
  * - other unconfirmed starts at the edges: the shifted title as a suggestion only ('renumbered-edge'), or the title as
  *   it is, unconfirmed, when no title is left to shift in
  *
@@ -395,8 +397,12 @@ function retitleFromSpeech(chapters, T) {
       else add(i, shifted(i), false, 'renumbered-edge')
       continue
     }
+    // front or back matter titles moved in by the shift ("Dedication", "Acknowledgments") are often not read out: at
+    // the edges they are taken as they are, when the section is short
+    const quietMatter = shifted(i) && !chapterbotSpeech.isHeadingExpected(shifted(i)) && endOf(i) - startOf(c) <= FRONT_MATTER_MAX_SEC
     if (i < first) {
-      if (shifted(i)) add(i, shifted(i), false, 'renumbered-edge')
+      if (quietMatter) add(i, shifted(i), true, 'front-matter')
+      else if (shifted(i)) add(i, shifted(i), false, 'renumbered-edge')
       else if (endOf(i) - startOf(c) > FRONT_MATTER_MAX_SEC) add(i, 'Prologue', false, 'front-matter-long')
       else add(i, i === 0 && startOf(c) < 1 ? 'Opening Credits' : 'Front Matter', true, 'front-matter')
       continue
@@ -405,7 +411,8 @@ function retitleFromSpeech(chapters, T) {
     const own = String(c.speech?.after || '')
     const tail = String(chapters[i + 1]?.speech?.before || '')
     const back = BACK_MATTER.find((b) => b.re.test(leadWords(own, BACK_MATTER_LEAD_WORDS)))
-    if (back) add(i, back.title, true, 'back-matter')
+    if (quietMatter) add(i, shifted(i), true, 'back-matter')
+    else if (back) add(i, back.title, true, 'back-matter')
     else if (CREDITS_RE.test(own) || CREDITS_RE.test(tail)) add(i, 'End Credits', true, 'back-matter')
     else if (shifted(i)) add(i, shifted(i), false, 'renumbered-edge')
     // no title left to shift in (the list's last titles moved off its end): the title stays, but is not confirmed

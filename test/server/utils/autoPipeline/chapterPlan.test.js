@@ -359,6 +359,25 @@ describe('autoPipeline chapterPlan', () => {
       expect(plan.retitleFromSpeech(real, 6000)).to.equal(null)
     })
 
+    it('front matter titles shifted onto short unspoken sections are taken (The Last Flight one behind)', () => {
+      const real = ['Opening Credits', 'Dedication', 'Epigraph', 'Prologue', ...Array.from({ length: 8 }, (_, i) => `${i + 1}. Claire`)]
+      const chapters = real.map((title, i) => ({
+        index: i,
+        title: i ? real[i - 1] : 'Track 1',
+        proposedStart: i < 4 ? i * 20 : 80 + (i - 4) * 900,
+        speech: i === 0 ? null : speech(i < 3 ? { before: 'and so.', after: 'Tell me about despair, yours.' } : { before: 'and so.', after: `${i === 3 ? 'Prologue' : `${i - 3}. Clare`}. It rained.`, heard: i === 3 ? 'Prologue' : `Chapter ${i - 3}` })
+      }))
+      const r = plan.retitleFromSpeech(chapters, 80 + 8 * 900)
+      expect(r.offset).to.equal(-1)
+      const to = Object.fromEntries(r.rows.map((x) => [x.index, [x.to, x.confident]]))
+      expect(to[0]).to.deep.equal(['Opening Credits', true])
+      expect(to[1]).to.deep.equal(['Dedication', true])
+      expect(to[2]).to.deep.equal(['Epigraph', true])
+      expect(to[3]).to.deep.equal(['Prologue', true])
+      // the last title fell off the list: the heard heading is only a suggestion
+      expect(to[11]).to.deep.equal(['Chapter 8', false])
+    })
+
     it('bare number titles ("1".."N") are placeholders too', () => {
       const bare = peck().map((c, i) => ({ ...c, title: String(i + 1) }))
       expect(plan.hasPlaceholderTitles(bare)).to.equal(true)
