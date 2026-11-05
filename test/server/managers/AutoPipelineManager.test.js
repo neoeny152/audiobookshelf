@@ -250,7 +250,15 @@ describe('AutoPipelineManager', () => {
         const entry = bookFinder.asins[asin]
         if (entry === 'missing') return { region: null, book: null, tried: ['us', 'in', 'uk'].map((region) => ({ region, status: 'not-found' })) }
         if (entry === 'error') return { region: null, book: null, tried: [{ region: first, status: 'error' }] }
-        if (entry === 'error-elsewhere') return { region: null, book: null, tried: [{ region: first, status: 'not-found' }, { region: 'de', status: 'error' }] }
+        if (entry === 'error-elsewhere')
+          return {
+            region: null,
+            book: null,
+            tried: [
+              { region: first, status: 'not-found' },
+              { region: 'de', status: 'error' }
+            ]
+          }
         const { region, book } = entry || { region: 'us', book: candidate({ asin }) }
         return { region, book: { ...book }, tried: [{ region: first, status: region === first ? 'found' : 'not-found' }, ...(region === first ? [] : [{ region, status: 'found' }])] }
       })
@@ -913,6 +921,31 @@ describe('AutoPipelineManager', () => {
       expect(speechClient.verify.callCount).to.equal(6)
     })
 
+    it('while chapterbot reports itself healthy, a busy sidecar is retried past the backoff list instead of giving up', async () => {
+      speech.busyCalls = 9
+      speechClient.advertisedFeatures = () => ['chapterbotVerify']
+      const id = await createItem()
+      await addItems([id])
+      await runAll(60)
+      expect(stateOf(id).chapters.result).to.equal('applied')
+      // 9 busy answers, then the check
+      expect(speechClient.verify.callCount).to.equal(10)
+    })
+
+    it('a speech check that runs out of time but checks some starts goes on until every start is checked, without a try', async () => {
+      // the sidecar answers only the first start of each request (as if the deadline cut the rest)
+      const verify = speechClient.verify
+      speechClient.verify = sinon.spy(async (args) => verify({ ...args, starts: args.starts.slice(0, 1) }))
+      const queued = sinon.spy(manager, 'queued')
+      const id = await createItem()
+      await addItems([id])
+      await runAll()
+      expect(stateOf(id).chapters.result).to.equal('applied')
+      expect(speechClient.verify.callCount).to.equal(BOOK_STARTS.length - 1)
+      // never queued for a speech check retry
+      expect(queued.getCalls().some((c) => /speech check/.test(String(c.args[2])))).to.equal(false)
+    })
+
     it('waits for a free chapter snap slot', async () => {
       const a = chapterSnapRunner.acquire('other-1', 'u1')
       const b = chapterSnapRunner.acquire('other-2', 'u2')
@@ -1406,19 +1439,22 @@ describe('AutoPipelineManager', () => {
       expect(stateOf(id)).to.include({ status: 'needs-review' })
     })
 
-    it('approving the proposal unchanged (as the review editor sends it) counts as the pipeline\'s chapters', async () => {
+    it("approving the proposal unchanged (as the review editor sends it) counts as the pipeline's chapters", async () => {
       speech.late.add('Chapter 2')
       const id = await createItem()
       await addItems([id])
       await runAll()
       const proposal = await manager.getProposal(id)
-      const approved = await manager.approve(id, proposal.proposedChapters.map((c) => ({ ...c })))
+      const approved = await manager.approve(
+        id,
+        proposal.proposedChapters.map((c) => ({ ...c }))
+      )
       expect(approved.chapters).to.include({ result: 'approved', edited: false })
       expect(approved.chapters.appliedHash).to.equal(chapterPlan.chaptersHash((await getItem(id)).media.chapters))
       expect(approved.chapters).to.not.have.property('pendingHash')
     })
 
-    it('chapters being applied when the server stopped still count as the pipeline\'s (pendingHash)', async () => {
+    it("chapters being applied when the server stopped still count as the pipeline's (pendingHash)", async () => {
       const id = await createItem({ asin: ASIN })
       await setLibrarySettings({ autoEpub: false })
       await addItems([id])
@@ -1464,7 +1500,7 @@ describe('AutoPipelineManager', () => {
       return fake
     }
 
-    it('repairs with the run\'s consent: starts the task, polls it, then matches and applies the chapters', async () => {
+    it("repairs with the run's consent: starts the task, polls it, then matches and applies the chapters", async () => {
       const seek = fakeSeekIndex()
       const id = await createItem()
       await manager.runItem(await getItem(id), await Database.libraryModel.findByPk(libraryId), { fix: true, repairConsent: true, userId: 'user-1' })

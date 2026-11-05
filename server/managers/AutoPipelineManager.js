@@ -59,7 +59,8 @@ const MAX_ATTEMPTS = 3
 const FIX_MIN_CONFIDENCE = 90
 /** books of a library the nightly sweep keeps waiting in the queue at a time */
 const SWEEP_BATCH = 10
-const MAX_SNAP_ROUNDS = 3
+/** Snap rounds while each round analyses more (a round only stops at its deadline); a safety cap */
+const MAX_SNAP_ROUNDS = 50
 const SPEECH_CHUNK = chapterbotSpeech.MAX_VERIFY_STARTS
 const MIN = 60 * 1000
 /** Cached GET /api/libraries/:id/needs-work responses (ApiCacheManager keys hold the URL without /api) */
@@ -149,6 +150,9 @@ class AutoPipelineManager extends EventEmitter {
     this.initialized = false
     this.now = Date.now
     this.timing = { ...DEFAULT_TIMING }
+    // test instances only: a short speech chunk deadline shows that running out of time never ends the speech check
+    const chunkMs = Number(process.env.ABS_PIPELINE_SPEECH_CHUNK_MS)
+    if (Number.isFinite(chunkMs) && chunkMs >= 5000) this.timing.speechChunkDeadlineMs = chunkMs
     /** worker */
     this.running = false
     this.rerun = false
@@ -1301,7 +1305,8 @@ class AutoPipelineManager extends EventEmitter {
 
   /**
    * Snap with the retry contract of POST /chapters/snap: when a run is not complete, run again with the proposed
-   * chapters and the not-analysed indexes, up to MAX_SNAP_ROUNDS rounds. No HTTP budget here (deadline 30 min).
+   * chapters and the not-analysed indexes, as long as every round analyses more (up to MAX_SNAP_ROUNDS). No HTTP budget
+   * here (deadline 30 min per round): running out of time never ends the analysis early.
    *
    * @returns {Promise<Object>} merged snap response
    */
@@ -1338,6 +1343,8 @@ class AutoPipelineManager extends EventEmitter {
       const notAnalysed = merged.chapters.filter((c) => c.reason === chapterSnap.REASONS.NOT_ANALYSED).map((c) => c.index)
       merged.complete = response.complete && !notAnalysed.length && !merged.chapters.some((c) => c.reason === chapterSnap.REASONS.ANALYSIS_FAILED)
       if (merged.complete || !notAnalysed.length) break
+      // no progress in this round: what is left fails for another reason
+      if (indexes && notAnalysed.length >= indexes.size) break
       input = chapterSnap.validateChapters(merged.proposedChapters, T)
       indexes = new Set(notAnalysed)
     }
@@ -1346,17 +1353,21 @@ class AutoPipelineManager extends EventEmitter {
 
   /**
    * Speech check the snap proposals in chunks of SPEECH_CHUNK starts (the HTTP request size), each with its own
-   * deadline. Verdicts already in `speech` are not checked again.
+   * deadline. Verdicts already in `speech` are not checked again. A chunk that runs out of time but checked some starts
+   * is not a failure: the rest goes into the next chunk, until every start is checked. Only a chunk that checks nothing
+   * (chapterbot busy, failing or unreachable) stops the run; the step then retries with a backoff.
    *
-   * @returns {Promise<{busy: boolean, unchecked: number[], warnings: string[]}>}
+   * @returns {Promise<{busy: boolean, unchecked: number[], warnings: string[], progress: boolean}>}
    */
   async runSpeechCheck({ snap, timeline, speech, onChunk }) {
     const wanted = snap.chapters.filter((c) => c.index > 0 && c.proposedStart >= 1 && !chapterSnap.SKIP_REASONS.has(c.reason) && !(String(c.index) in speech))
     const titles = snap.chapters.map((c) => c.title)
     const warnings = []
     let busy = false
-    for (let k = 0; k < wanted.length; k += SPEECH_CHUNK) {
-      const chunk = wanted.slice(k, k + SPEECH_CHUNK)
+    let progress = false
+    let pending = wanted
+    while (pending.length) {
+      const chunk = pending.slice(0, SPEECH_CHUNK)
       const verifier = chapterbotSpeech.createVerifier({
         titles,
         skipReasons: chapterSnap.SKIP_REASONS,
@@ -1372,14 +1383,18 @@ class AutoPipelineManager extends EventEmitter {
       warnings.push(...chunkWarnings)
       for (const v of verdicts) if (v && Number.isInteger(v.index)) speech[String(v.index)] = { speech: v.speech ?? null, confidence: v.confidence ?? null }
       if (onChunk) await onChunk()
-      if (chunk.some((c) => !(String(c.index) in speech))) {
-        // busy (429/503) or failed: the rest is retried later
+      const left = pending.filter((c) => !(String(c.index) in speech))
+      if (left.length === pending.length) {
+        // nothing checked: busy (429/503) or failed, the rest is retried later
         busy = chunkWarnings.some((w) => /busy/i.test(w))
         break
       }
+      // a time limit inside the chunk only means one more chunk
+      progress = true
+      pending = left
     }
     const unchecked = wanted.filter((c) => !(String(c.index) in speech)).map((c) => c.index)
-    return { busy, unchecked, warnings }
+    return { busy, unchecked, warnings, progress }
   }
 
   /**
@@ -1389,20 +1404,22 @@ class AutoPipelineManager extends EventEmitter {
    * chapters would get (with titles from the speech), so a renumbered "Chapter 36" is checked as such. Verdicts are
    * merged into `speech` (chapterPlan.acceptRecheck); a busy or failing sidecar leaves the first verdicts as they are.
    *
-   * @returns {Promise<{rechecked: number, confirmed: number}>}
+   * @returns {Promise<{rechecked: number, confirmed: number, failed: boolean}>} failed: chapterbot did not answer a
+   *   batch (busy or failing); the verdicts of the batches before it are kept, the rest is listened to again later
    */
   async runHeadingRecheck({ snap, timeline, speech, T }) {
     const pre = chapterPlan.applyRetitle(this.mergeSpeech(snap, speech), T)
     const targets = chapterPlan.recheckTargets(pre.snap)
-    if (!targets.length) return { rechecked: 0, confirmed: 0 }
+    if (!targets.length) return { rechecked: 0, confirmed: 0, failed: false }
     const titles = (pre.suggested || pre.snap.proposedChapters).map((c) => c.title)
     let files
     try {
       files = this.speechClient.mapFiles(timeline)
     } catch {
-      return { rechecked: 0, confirmed: 0 }
+      return { rechecked: 0, confirmed: 0, failed: false }
     }
     let confirmed = 0
+    let failed = false
     let rechecked = 0
     // small batches, like the speech check (chapterbotSpeech.BATCH_SIZE)
     for (let k = 0; k < targets.length; k += chapterbotSpeech.BATCH_SIZE) {
@@ -1412,6 +1429,7 @@ class AutoPipelineManager extends EventEmitter {
         ;({ results } = await this.speechClient.verify({ files, starts: chunk.map((t) => t.at), beforeSec: 1, afterSec: chapterPlan.RECHECK_CLIP_SEC, signal: null, timeoutMs: this.timing.speechChunkDeadlineMs }))
       } catch (error) {
         Logger.warn(`[AutoPipeline] Heading recheck stopped: ${error.message}`)
+        failed = true
         break
       }
       for (const t of chunk) {
@@ -1426,7 +1444,7 @@ class AutoPipelineManager extends EventEmitter {
         speech[String(t.index)] = { ...first, speech: kept }
       }
     }
-    return { rechecked, confirmed }
+    return { rechecked, confirmed, failed }
   }
 
   /**
@@ -1622,27 +1640,35 @@ class AutoPipelineManager extends EventEmitter {
       // the pipeline never applies chapters without a speech check
       return evaluateAndFinish('speech-check-unavailable')
     }
-    const { busy, unchecked } = await this.runSpeechCheck({
+    // chapterbot did not answer: try again later. Only failed requests count as tries (never a time limit), and while
+    // chapterbot reports itself healthy the step keeps retrying at the last backoff instead of giving up
+    const retryLater = async (what, busy) => {
+      analysis.speechTries = (analysis.speechTries || 0) + 1
+      await this.store.saveAnalysis(libraryItem.id, analysis)
+      const backoff = this.timing.speechBackoffMs
+      const healthy = typeof this.speechClient.advertisedFeatures === 'function' && this.speechClient.advertisedFeatures().length > 0
+      if (analysis.speechTries > backoff.length && !healthy) {
+        this.log(state, 'chapters', `speech check unavailable after ${analysis.speechTries} tries, ${what}`)
+        return evaluateAndFinish('speech-check-unavailable')
+      }
+      const wait = backoff[Math.min(analysis.speechTries, backoff.length) - 1]
+      const of = analysis.speechTries > backoff.length ? 'chapterbot is up, retrying' : `retry ${analysis.speechTries} of ${backoff.length}`
+      this.log(state, 'chapters', `chapterbot ${busy ? 'busy' : 'unavailable'}: ${what}, retry ${analysis.speechTries} in ${Math.round(wait / 1000)}s`)
+      this.queued(state, 'chapters', `chapterbot busy, speech check ${of}`, wait)
+      return this.save(state)
+    }
+    const { busy, unchecked, progress } = await this.runSpeechCheck({
       snap: analysis.snap,
       timeline,
       speech: analysis.speech,
       onChunk: () => this.store.saveAnalysis(libraryItem.id, analysis)
     })
-    if (unchecked.length) {
-      analysis.speechTries = (analysis.speechTries || 0) + 1
-      await this.store.saveAnalysis(libraryItem.id, analysis)
-      const backoff = this.timing.speechBackoffMs
-      if (analysis.speechTries > backoff.length) {
-        this.log(state, 'chapters', `speech check unavailable after ${analysis.speechTries} tries, ${unchecked.length} chapters unchecked`)
-        return evaluateAndFinish('speech-check-unavailable')
-      }
-      const wait = backoff[analysis.speechTries - 1]
-      this.log(state, 'chapters', `chapterbot ${busy ? 'busy' : 'unavailable'}: ${unchecked.length} chapters not speech checked, retry ${analysis.speechTries} in ${Math.round(wait / 1000)}s`)
-      this.queued(state, 'chapters', `chapterbot busy, speech check retry ${analysis.speechTries} of ${backoff.length}`, wait)
-      return this.save(state)
-    }
+    // chapterbot answered: the failed tries before no longer count
+    if (progress) analysis.speechTries = 0
+    if (unchecked.length) return retryLater(`${unchecked.length} chapters not speech checked`, busy)
     if (!analysis.rechecked) {
-      const { rechecked, confirmed } = await this.runHeadingRecheck({ snap: analysis.snap, timeline, speech: analysis.speech, T })
+      const { rechecked, confirmed, failed } = await this.runHeadingRecheck({ snap: analysis.snap, timeline, speech: analysis.speech, T })
+      if (failed) return retryLater('the second listen did not finish', true)
       analysis.rechecked = true
       await this.store.saveAnalysis(libraryItem.id, analysis)
       if (rechecked) this.log(state, 'chapters', `listened again closer to the speech at ${rechecked} starts without a heading: ${confirmed} heard one`)
