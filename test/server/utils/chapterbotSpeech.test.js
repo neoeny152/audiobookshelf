@@ -392,6 +392,64 @@ describe('chapterbotSpeech', () => {
         headingExpected: false
       },
       {
+        name: 'composite title: the part name, an epigraph, then the chapter heading (The Knave and the Moon)',
+        title: 'The Joust - Chapter 5: My Queen, the Last Diviner, Five days earlier',
+        before: "We're fighting in a tournament, boys.",
+        after: 'The joust, not all that are lost, are gone. Chapter 5. My Queen.',
+        expected: { heading: true, late: false, early: false }
+      },
+      {
+        name: 'composite title: the part name alone, spelt differently, with the chapter heading past the clip',
+        title: 'Feats of Strength - Chapter 16: Ghosts in the Yard',
+        before: 'Hello, Bartholomew.',
+        after: 'Feet of strength. The lowest creature can still reach the highest peak.',
+        expected: { heading: true }
+      },
+      {
+        name: 'composite title: a short part name has to be heard whole',
+        title: 'The Hunt - Chapter 21: Playacting',
+        before: 'along with it.',
+        after: 'The hunt. Even death bears its flowers.',
+        expected: { heading: true }
+      },
+      {
+        name: 'composite title: another chapter number is not its heading',
+        title: 'The Hunt - Chapter 21: Playacting',
+        before: 'along with it.',
+        after: 'Chapter 22. Light, in stone.',
+        expected: { heading: false, heard: 'Chapter 22' }
+      },
+      {
+        name: 'composite title: the part name later in prose is not its heading',
+        title: 'The Joust - Chapter 5: My Queen',
+        before: 'she said.',
+        after: 'Everyone in the city came out to watch the joust that morning.',
+        expected: { heading: false }
+      },
+      {
+        name: 'a publisher promo after the credits is back matter (Raising Readers)',
+        title: 'Raising Readers',
+        before: 'visit joinraisingreaders.com. Let us keep reading.',
+        after: 'This has been a Hachette audio production of The Knave and the Moon.',
+        expected: { heading: false },
+        headingExpected: false
+      },
+      {
+        name: 'a section that sounds like the credits is back matter whatever its title',
+        title: 'The Storm Breaks',
+        before: 'and that was the end.',
+        after: 'This has been a Macmillan Audio production. Copyright 2024.',
+        expected: { heading: false },
+        headingExpected: false
+      },
+      {
+        name: 'credits speech never makes a chapter heading title back matter',
+        title: 'Chapter 12',
+        before: 'and that was the end.',
+        after: 'You have been listening to chapter twelve. This has been a Macmillan Audio production.',
+        expected: { late: false }
+      },
+      {
         name: 'another list number read out first is another chapter, even with the same name (The Last Flight)',
         title: '2. Claire, Monday, February 21',
         before: 'and so.',

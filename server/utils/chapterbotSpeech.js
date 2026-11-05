@@ -409,7 +409,15 @@ const UNSPOKEN_TITLE_STARTS = Object.freeze(
     'back matter',
     'publishers note',
     'a note from the publisher',
-    'bonus material'
+    'bonus material',
+    // publisher promos and closing lines after the credits (Hachette's "Raising Readers")
+    'raising readers',
+    'end of',
+    'excerpt',
+    'preview',
+    'a preview',
+    'sneak peek',
+    'about the publisher'
   ].map((t) => t.split(' '))
 )
 
@@ -437,6 +445,47 @@ function words(s) {
   return String(s || '')
     .split(/\s+/)
     .filter(Boolean)
+}
+
+/** Spoken credits and publisher lines: the section is back matter */
+const CREDITS_SPEECH_RE = /\b(this has been an? [a-z ]{0,40}production|you('ve| have) been listening|audio production of|is available in print|visit [a-z0-9.]+\.com)\b/i
+
+/** A part name before the chapter heading of a composite title ("The Joust - Chapter 5: My Queen") */
+const COMPOSITE_RE = /^\s*(.*?\S)\s*(?:[-–—:,;]\s*)+(chapter\s+\S+.*)$/i
+/** The part name is heard when it starts within this many words of the clip */
+const COMPOSITE_PART_LEAD = 3
+
+/**
+ * The heading of a composite title, "<Part> - Chapter N: <Title>", heard at the start. Narrators often read an epigraph
+ * between the part name and the chapter heading ("The joust. Not all that are lost are gone. Chapter 5. My Queen."), so
+ * either is enough:
+ * - the part name starts within the first COMPOSITE_PART_LEAD words, with at least half its words heard (spelling
+ *   tolerant, see tokenMatch; "Feet of strength" for "Feats of Strength") and one of them five letters or longer, or
+ *   every word for a short name ("The Hunt")
+ * - "Chapter N" with the title's number anywhere in the opening 25 words (exact)
+ *
+ * @param {string} title
+ * @param {string[]} afterTok - tokens of the first 25 words of the after clip
+ * @returns {boolean}
+ */
+function compositeHeard(title, afterTok) {
+  const m = String(title || '').match(COMPOSITE_RE)
+  if (!m) return false
+  const partTok = tokens(m[1]).filter((t) => !TITLE_STOP.has(t))
+  const chapterTok = tokens(m[2]).slice(0, 2)
+  if (!partTok.length || HEADING_WORD_RE.test(partTok[0]) || chapterTok[0] !== 'chapter' || !/^\d+$/.test(chapterTok[1] || '')) return false
+  if (findTokens(afterTok, chapterTok, true) >= 0) return true
+  const hay = afterTok.filter((t) => !TITLE_STOP.has(t))
+  const part = partTok.slice(0, 4)
+  for (let i = 0; i < COMPOSITE_PART_LEAD && i < hay.length; i++) {
+    const window = hay.slice(i, i + part.length + 1)
+    const hits = part.filter((w) => window.some((h) => tokenMatch(h, w)))
+    // the part name has to start here
+    if (!part.some((w) => tokenMatch(hay[i], w))) continue
+    if (hits.length === part.length) return true
+    if (hits.length * 2 >= part.length && hits.some((w) => w.length >= 5)) return true
+  }
+  return false
 }
 
 /**
@@ -485,11 +534,13 @@ function assessSpeech(title, before, after) {
   const numberFirst = (tt[0] === 'chapter' && /^\d+$/.test(tt[1] || '') && afterTok[0] === tt[1]) || (!!listNumber && afterTok[0] === listNumber[1])
   // ...and another number read out first is another chapter, whatever the name after it ("3. Clare" is not "2. Claire")
   const otherNumberFirst = !!listNumber && /^\d+$/.test(afterTok[0] || '') && afterTok[0] !== listNumber[1] && !!heardHeading(after)
-  const heading = ((keyAt >= 0 && keyAt <= 5) || numberFirst) && !early && !otherNumberFirst
+  const heading = ((keyAt >= 0 && keyAt <= 5) || numberFirst || compositeHeard(title, afterTok)) && !early && !otherNumberFirst
 
   // a start flagged LATE or EARLY is not where the speech check listened for, so what it heard there may be the
   // neighbouring chapter ("End of chapter three. ... Chapter four.")
-  const expected = isHeadingExpected(title)
+  // a section that sounds like the credits or a publisher's closing words is back matter whatever its title, unless the
+  // title is a chapter heading ("This has been a Hachette Audio production", "visit joinraisingreaders.com")
+  const expected = isHeadingExpected(title) && !(CREDITS_SPEECH_RE.test(`${after} `) && !isHeadingTitle && !/^\s*\d/.test(String(title || '')))
   // a number alone at a front or back matter start is more likely "To my..." heard as "2." than a chapter number
   const heard = late || early ? null : heardHeading(after, { bare: expected })
 
