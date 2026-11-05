@@ -24,6 +24,8 @@ class AudioMetaTags {
     this.tagIsbn = null
     this.tagLanguage = null
     this.tagASIN = null
+    /** fork: AUDIBLE_LOCALE of a rip ("india", "uk", ...) */
+    this.tagAudibleLocale = null
     this.tagItunesId = null
     this.tagPodcastType = null
     this.tagEpisodeType = null
@@ -132,6 +134,7 @@ class AudioMetaTags {
     this.tagIsbn = metadata.tagIsbn || null
     this.tagLanguage = metadata.tagLanguage || null
     this.tagASIN = metadata.tagASIN || null
+    this.tagAudibleLocale = metadata.tagAudibleLocale || null
     this.tagItunesId = metadata.tagItunesId || null
     this.tagPodcastType = metadata.tagPodcastType || null
     this.tagEpisodeType = metadata.tagEpisodeType || null
@@ -173,6 +176,7 @@ class AudioMetaTags {
     this.tagIsbn = payload.file_tag_isbn || null
     this.tagLanguage = payload.file_tag_language || null
     this.tagASIN = payload.file_tag_asin || null
+    this.tagAudibleLocale = payload.file_tag_audible_locale || null
     this.tagItunesId = payload.file_tag_itunesid || null
     this.tagPodcastType = payload.file_tag_podcasttype || null
     this.tagEpisodeType = payload.file_tag_episodetype || null
@@ -214,6 +218,7 @@ class AudioMetaTags {
       tagIsbn: payload.file_tag_isbn || null,
       tagLanguage: payload.file_tag_language || null,
       tagASIN: payload.file_tag_asin || null,
+      tagAudibleLocale: payload.file_tag_audible_locale || null,
       tagItunesId: payload.file_tag_itunesid || null,
       tagPodcastType: payload.file_tag_podcasttype || null,
       tagEpisodeType: payload.file_tag_episodetype || null,

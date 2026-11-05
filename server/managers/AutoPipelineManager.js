@@ -15,7 +15,7 @@ const chapterSnapRunner = require('../utils/chapterSnapRunner')
 const { applyChapters, isValidChapterPayload } = require('../utils/applyChapters')
 const { PipelineStore } = require('../utils/autoPipeline/store')
 const { normalizeAutoPipelineSettings, isGateOn, effectiveProvider, isAudibleProvider, regionForProvider } = require('../utils/autoPipeline/settings')
-const { itemForScoring, pickMatch, MAX_CANDIDATES } = require('../utils/autoPipeline/matchScore')
+const { itemForScoring, pickMatch, scoreCandidate, isOtherBook, fileRegionOf, isBlurbSubtitle, searchTitleFor, MAX_CANDIDATES, KEEP_CANDIDATES } = require('../utils/autoPipeline/matchScore')
 const chapterPlan = require('../utils/autoPipeline/chapterPlan')
 const { getItemHealth } = require('../utils/itemHealth')
 
@@ -1073,77 +1073,224 @@ class AutoPipelineManager extends EventEmitter {
   // Step 3: matching
   //
 
+  /**
+   * Match the book on Audible. The paths, in order (state.match.path records the one that decided):
+   * - asin-region: the book's ASIN is found in the library's region and is this book: kept, nothing written (an
+   *   ASIN matched by hand, from tags or an earlier match is never replaced by a search)
+   * - asin-other-region: the ASIN is not in the library's region but in another store's (rips from audible.in,
+   *   .co.uk, ...; the AUDIBLE_LOCALE tag is tried first): that edition is the file's own, so it is scored like a
+   *   search result and applied above the threshold, and the chapters step reads that region's chapters
+   * - title-search: no ASIN, an ASIN no region knows (bogus), one that is plainly another book, or an
+   *   other-region edition below the threshold: a title + author search in the library's region, then in the
+   *   file's region when the tags name one. A match above the threshold replaces such an ASIN.
+   * Below the threshold the book waits for review with the best candidates of every path.
+   */
   async stepMatching(state, libraryItem, library, settings) {
-    if (libraryItem.media.asin) {
-      // never overwrite an ASIN (matched by hand, from tags or an earlier match)
-      state.match = { result: 'existing-asin', asin: libraryItem.media.asin }
-      this.log(state, 'matching', `existing ASIN ${libraryItem.media.asin}, not matched again`)
+    const media = libraryItem.media
+    const existingAsin = media.asin || null
+    const provider = effectiveProvider(library, settings)
+    if (existingAsin && !isAudibleProvider(provider)) {
+      // nothing to check the ASIN against
+      state.match = { result: 'existing-asin', asin: existingAsin }
+      this.log(state, 'matching', `existing ASIN ${existingAsin}, not matched again`)
       return this.advance(state, settings, 'match')
     }
-    if (library.settings?.skipMatchingMediaWithIsbn && libraryItem.media.isbn) {
+    if (!existingAsin && library.settings?.skipMatchingMediaWithIsbn && media.isbn) {
       // the library asks not to match books that have an ISBN (as the stock library match does)
       state.match = { result: 'skipped', reason: 'isbn' }
       this.log(state, 'matching', 'skipped: the book has an ISBN and the library skips matching those')
       return this.advance(state, settings, 'match')
     }
-    const provider = effectiveProvider(library, settings)
     if (!isAudibleProvider(provider)) {
       state.match = { result: 'skipped', reason: 'provider', provider }
       this.log(state, 'matching', `skipped: provider "${provider}" is not Audible`)
       return this.advance(state, settings, 'match')
     }
 
-    const media = libraryItem.media
     // measures MP3s without a seek header, so the scores use their real length
     await this.measureSeekIndex(libraryItem)
-    const results = await this.getBookFinder().search(libraryItem, provider, media.title, media.authorName, media.isbn, null, { maxFuzzySearches: 2 })
-    const candidates = (Array.isArray(results) ? results : []).slice(0, MAX_CANDIDATES)
+    const item = itemForScoring(libraryItem)
     const minConfidence = state.trigger === 'fix' ? FIX_MIN_CONFIDENCE : settings.autoMatchMinConfidence
-    const decision = pickMatch(itemForScoring(libraryItem), candidates, minConfidence)
+    const libraryRegion = regionForProvider(provider)
+    const fileRegion = fileRegionOf(libraryItem)
+    const finder = this.getBookFinder()
+    /** every path tried, for the state and the log */
+    const paths = []
+    const decisions = []
+    /** the other-region edition of the existing ASIN (the file's own): its chapters fit the file */
+    let fileEdition = null
+    let asinCheck = null
+
+    if (existingAsin) {
+      const lookup = await finder.findAudibleAsin(existingAsin, [libraryRegion, fileRegion].filter(Boolean))
+      const tried = Array.isArray(lookup?.tried) ? lookup.tried : []
+      if (lookup?.book && lookup.region === libraryRegion) {
+        const score = scoreCandidate(item, lookup.book)
+        if (!isOtherBook(score)) {
+          state.match = { result: 'existing-asin', asin: existingAsin, path: 'asin-region', region: libraryRegion, confidence: score.confidence, provider, minConfidence }
+          this.log(state, 'matching', `existing ASIN ${existingAsin} found in region ${libraryRegion} (${score.confidence} %), not matched again`)
+          return this.advance(state, settings, 'match')
+        }
+        asinCheck = { asin: existingAsin, result: 'other-book', region: libraryRegion, title: score.title, confidence: score.confidence }
+        paths.push({ path: 'asin-region', region: libraryRegion, result: 'other-book', confidence: score.confidence })
+        this.log(state, 'matching', `existing ASIN ${existingAsin} is "${score.title}" (${score.confidence} %, capped by ${score.caps.join(', ')}): another book, searching by title`)
+      } else if (lookup?.book) {
+        const decision = this.annotate(pickMatch(item, [lookup.book], minConfidence), 'asin-other-region', lookup.region)
+        decisions.push(decision)
+        paths.push({ path: 'asin-other-region', region: lookup.region, result: decision.result, confidence: decision.confidence })
+        this.logDecision(state, `ASIN ${existingAsin} in region ${lookup.region}`, decision)
+        if (decision.result === 'matched') return this.applyMatch(state, libraryItem, library, settings, decision, { provider, minConfidence, existingAsin, paths })
+        const score = decision.candidates[0]
+        if (score && isOtherBook(score)) asinCheck = { asin: existingAsin, result: 'other-book', region: lookup.region, title: score.title, confidence: score.confidence }
+        else fileEdition = { asin: existingAsin, region: lookup.region }
+      } else {
+        const libraryStatus = tried.find((t) => t.region === libraryRegion)?.status || null
+        if (libraryStatus === 'error' || !tried.length) {
+          // Audible could not be asked: as before, the ASIN is kept (the chapters step reads its chapters)
+          state.match = { result: 'existing-asin', asin: existingAsin, path: 'asin-unverified', region: libraryRegion, provider, minConfidence }
+          this.log(state, 'matching', `existing ASIN ${existingAsin} could not be checked (Audible lookup failed), kept`)
+          return this.advance(state, settings, 'match')
+        }
+        if (tried.some((t) => t.status === 'error')) {
+          // not in the library's region, and some other region could not be asked: try again later
+          throw new Error(
+            `the ASIN ${existingAsin} lookup failed in region(s) ${tried
+              .filter((t) => t.status === 'error')
+              .map((t) => t.region)
+              .join(', ')}`
+          )
+        }
+        asinCheck = { asin: existingAsin, result: 'not-found' }
+        paths.push({ path: 'asin', region: null, result: 'not-found', confidence: null })
+        this.log(state, 'matching', `existing ASIN ${existingAsin} is not on Audible in any region, searching by title`)
+      }
+    }
+
+    // title + author search: the library's region, then the store the file comes from
+    const regions = [libraryRegion, ...(fileRegion && fileRegion !== libraryRegion ? [fileRegion] : [])]
+    for (const region of regions) {
+      const searchProvider = region === libraryRegion ? provider : `audible.${region}`
+      const results = await this.titleSearch(finder, libraryItem, item, searchProvider)
+      const decision = this.annotate(pickMatch(item, results, minConfidence), region === libraryRegion ? 'title-search' : 'title-search-file-region', region)
+      decisions.push(decision)
+      paths.push({ path: decision.path, region, result: decision.result, confidence: decision.confidence })
+      this.logDecision(state, `title search "${searchTitleFor(item)}" in region ${region}`, decision)
+      if (decision.result === 'matched') return this.applyMatch(state, libraryItem, library, settings, decision, { provider, minConfidence, existingAsin, paths, fileEdition, asinCheck })
+    }
+
+    // no path decided: review, with the best candidates of every path
+    const best = decisions.reduce((b, d) => (d.confidence !== null && (!b || b.confidence === null || d.confidence > b.confidence) ? d : b), decisions[0] || null)
+    const candidates = decisions
+      .flatMap((d) => d.candidates)
+      .sort((a, b) => b.confidence - a.confidence)
+      .filter((c, i, all) => all.findIndex((o) => o.asin === c.asin) === i)
+      .slice(0, KEEP_CANDIDATES)
+    const reason = best?.reason || 'no-match'
     state.match = {
-      result: decision.result,
-      reason: decision.reason,
-      confidence: decision.confidence,
-      asin: decision.asin,
+      result: 'needs-review',
+      reason,
+      confidence: best?.confidence ?? null,
+      asin: best?.asin ?? null,
+      path: best?.path || null,
+      region: best?.region || null,
       provider,
       minConfidence,
-      candidates: decision.candidates
+      paths,
+      ...(existingAsin ? { existingAsin } : {}),
+      ...(asinCheck ? { asinCheck } : {}),
+      ...(fileEdition ? { fileEdition } : {}),
+      candidates
     }
+    if (state.dryRun) state.match.would = `would need review: match ${reason}${best?.confidence !== null && best?.confidence !== undefined ? ` (best ${best.confidence} %)` : ''}`
+    // chapters and the EPUB depend on the right book
+    return this.finish(state, 'needs-review', `match: ${reason}`)
+  }
+
+  /** pickMatch's decision with the path and region it came from (also on its candidates, for the review UI) */
+  annotate(decision, path, region) {
+    return { ...decision, path, region, candidates: decision.candidates.map((c) => ({ ...c, path, region })) }
+  }
+
+  logDecision(state, what, decision) {
     const scores = decision.candidates.map(
       (c) =>
         `${c.asin} ${c.confidence}% [${Object.entries(c.components)
           .map(([k, v]) => `${k} ${v}`)
           .join(', ')}${c.caps.length ? `; capped by ${c.caps.join(', ')}` : ''}]`
     )
-    this.log(state, 'matching', `${decision.result}${decision.reason ? ` (${decision.reason})` : ''}; ${scores.join(' | ') || 'no candidates'}`)
+    this.log(state, 'matching', `${what}: ${decision.result}${decision.reason ? ` (${decision.reason})` : ''}; ${scores.join(' | ') || 'no candidates'}`)
+  }
 
-    if (decision.result !== 'matched') {
-      if (state.dryRun) state.match.would = `would need review: match ${decision.reason}${decision.confidence !== null ? ` (best ${decision.confidence} %)` : ''}`
-      // chapters and the EPUB depend on the right book
-      return this.finish(state, 'needs-review', `match: ${decision.reason}`)
+  /**
+   * Audible title + author search with a cleaned title ("(Unabridged)", series and book number decorations dropped),
+   * then the title as it is when the cleaned one finds nothing.
+   *
+   * @returns {Promise<Object[]>} at most MAX_CANDIDATES results
+   */
+  async titleSearch(finder, libraryItem, item, provider) {
+    const media = libraryItem.media
+    const query = searchTitleFor(item)
+    let results = await finder.search(libraryItem, provider, query, media.authorName, media.isbn, null, { maxFuzzySearches: 2 })
+    if ((!Array.isArray(results) || !results.length) && query !== media.title && media.title) {
+      results = await finder.search(libraryItem, provider, media.title, media.authorName, media.isbn, null, { maxFuzzySearches: 1 })
+    }
+    return (Array.isArray(results) ? results : []).slice(0, MAX_CANDIDATES)
+  }
+
+  /**
+   * Apply a match decision (dry run: only record it). An existing ASIN is replaced only when the decision came from a
+   * title search after the ASIN proved bogus, another book, or an edition below the threshold.
+   */
+  async applyMatch(state, libraryItem, library, settings, decision, { provider, minConfidence, existingAsin = null, paths = [], fileEdition = null, asinCheck = null }) {
+    const replacesAsin = !!existingAsin && decision.asin !== existingAsin
+    state.match = {
+      result: 'matched',
+      reason: null,
+      confidence: decision.confidence,
+      asin: decision.asin,
+      path: decision.path,
+      region: decision.region,
+      provider,
+      minConfidence,
+      paths,
+      ...(existingAsin ? { existingAsin } : {}),
+      ...(asinCheck ? { asinCheck } : {}),
+      ...(fileEdition ? { fileEdition } : {}),
+      candidates: decision.candidates
     }
     if (state.dryRun) {
-      state.match.would = `would match ${decision.asin} at ${decision.confidence} %`
+      const via = decision.path === 'title-search' ? '' : ` (${decision.path}, region ${decision.region})`
+      state.match.would = `would match ${decision.asin}${via} at ${decision.confidence} %${replacesAsin ? `, replacing ASIN ${existingAsin}` : ''}`
       return this.advance(state, settings, 'match')
     }
 
+    const candidate = clone(decision.candidate)
+    // a marketing line in the subtitle field is not written into the book
+    if (isBlurbSubtitle(candidate.subtitle)) candidate.subtitle = null
     const applied = await this.getLibraryScanner().runWithLibraryLock(library.id, async () => {
       const blocked = await this.writeBlocked(state)
       if (blocked) return { blocked }
       const fresh = await Database.libraryItemModel.getExpandedById(libraryItem.id)
       if (!fresh?.media) return { gone: true }
-      if (fresh.media.asin) return { asin: fresh.media.asin }
-      const result = await this.getScanner().applyBookMatch(this.apiRouter, fresh, clone(decision.candidate), {})
-      return { result }
+      if ((fresh.media.asin || null) !== existingAsin) return { asinChanged: true, asin: fresh.media.asin || null }
+      // the ASIN being replaced, and a blurb the tags put in the subtitle, give way to the match (quick match only
+      // fills empty fields)
+      if (replacesAsin) fresh.media.asin = null
+      const blurb = isBlurbSubtitle(fresh.media.subtitle) ? fresh.media.subtitle : null
+      if (blurb) fresh.media.subtitle = null
+      const result = await this.getScanner().applyBookMatch(this.apiRouter, fresh, candidate, {})
+      return { result, clearedSubtitle: blurb && result?.updated ? blurb : null }
     })
     if (applied.blocked) throw new StepSuperseded(applied.blocked)
     if (applied.gone) return this.finish(state, 'failed', 'the library item no longer exists')
-    if (applied.asin) {
+    if (applied.asinChanged) {
       state.match = { ...state.match, result: 'existing-asin', asin: applied.asin }
-      this.log(state, 'matching', `an ASIN (${applied.asin}) was set meanwhile, not matched`)
+      this.log(state, 'matching', `the ASIN changed meanwhile (${applied.asin || 'removed'}), not matched`)
     } else {
       state.match.applied = true
-      this.log(state, 'matching', `applied ${decision.asin} (${applied.result?.updated ? 'updated' : 'no changes'})`)
+      if (replacesAsin) state.match.replacedAsin = existingAsin
+      if (applied.clearedSubtitle) state.match.clearedSubtitle = applied.clearedSubtitle
+      this.log(state, 'matching', `applied ${decision.asin} via ${decision.path} (region ${decision.region}, ${decision.confidence} %)${replacesAsin ? `, replacing ASIN ${existingAsin}` : ''}${applied.clearedSubtitle ? ', blurb subtitle removed' : ''} (${applied.result?.updated ? 'updated' : 'no changes'})`)
     }
     return this.advance(state, settings, 'match')
   }
@@ -1327,15 +1474,26 @@ class AutoPipelineManager extends EventEmitter {
 
     // source
     const asin = media.asin || (state.dryRun && state.match?.result === 'matched' ? state.match.asin : null)
-    const region = regionForProvider(provider)
     let source = null
     let proposedInput = null
-    if (asin) {
-      const data = await this.getBookFinder().findChapters(asin, region)
+    // the region the match found the ASIN in (another store's edition), else the library's; then the file's own
+    // edition when the match is another one: chapter times are per edition, so the one whose runtime fits the audio wins
+    const lookups = []
+    if (asin) lookups.push({ asin, region: (state.match?.asin === asin && state.match?.region) || regionForProvider(provider) })
+    const fileEdition = state.match?.fileEdition
+    if (fileEdition?.asin && !lookups.some((l) => l.asin === fileEdition.asin && l.region === fileEdition.region)) lookups.push({ asin: fileEdition.asin, region: fileEdition.region })
+    const RANK = { aligned: 0, near: 1 }
+    for (const { asin: lookupAsin, region } of lookups) {
+      const data = await this.getBookFinder().findChapters(lookupAsin, region)
       const audible = chapterPlan.pickAudibleSource(data, T)
-      source = { kind: audible.result, asin, region, variant: audible.variant, diffSec: audible.diffSec, runtimeSec: audible.runtimeSec, isAccurate: audible.isAccurate, chapters: audible.chapters.length }
-      if (audible.result === 'aligned' || audible.result === 'near') proposedInput = audible.chapters
-      this.log(state, 'chapters', `Audible chapters ${asin}/${region}: ${audible.result}${audible.diffSec !== null ? `, ${audible.variant} runtime off by ${audible.diffSec}s` : ''}`)
+      this.log(state, 'chapters', `Audible chapters ${lookupAsin}/${region}: ${audible.result}${audible.diffSec !== null ? `, ${audible.variant} runtime off by ${audible.diffSec}s` : ''}`)
+      const candidate = { kind: audible.result, asin: lookupAsin, region, variant: audible.variant, diffSec: audible.diffSec, runtimeSec: audible.runtimeSec, isAccurate: audible.isAccurate, chapters: audible.chapters.length }
+      const better = audible.result in RANK && (!proposedInput || RANK[audible.result] < RANK[source.kind])
+      if (better) {
+        source = candidate
+        proposedInput = audible.chapters
+      } else if (!source) source = candidate
+      if (source.kind === 'aligned') break
     }
     if (!proposedInput) {
       if (kind === 'scanner' && current.length >= 2) {

@@ -641,6 +641,23 @@ class BookFinder {
     return [...new Set(covers)]
   }
 
+  /**
+   * Fork (auto pipeline): an Audible ASIN looked up in the preferred regions, then in all others.
+   *
+   * @param {string} asin
+   * @param {string[]} preferred - regions in order
+   * @returns {Promise<{region: string|null, book: Object|null, tried: {region: string, status: string}[]}>} book: cleaned like a search result
+   */
+  async findAudibleAsin(asin, preferred = []) {
+    const found = await this.audible.findAsinInRegions(asin, preferred, this.#providerResponseTimeout)
+    const book = found.item ? this.audible.cleanResult({ ...found.item, region: found.item.region || found.region }) : null
+    if (book?.description) {
+      book.description = htmlSanitizer.sanitize(book.description)
+      book.descriptionPlain = htmlSanitizer.stripAllTags(book.description)
+    }
+    return { region: found.region, book, tried: found.tried }
+  }
+
   findChapters(asin, region) {
     return this.audnexus.getChaptersByASIN(asin, region)
   }

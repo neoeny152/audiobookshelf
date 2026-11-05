@@ -1,6 +1,6 @@
 const { expect } = require('chai')
 
-const { scoreCandidate, pickMatch, titleVariants, itemForScoring } = require('../../../../server/utils/autoPipeline/matchScore')
+const { scoreCandidate, pickMatch, titleVariants, itemForScoring, regionForLocale, fileRegionOf, isBlurbSubtitle, searchTitleFor, isOtherBook } = require('../../../../server/utils/autoPipeline/matchScore')
 
 // Dungeon Crawler Carl, book 1: about 13 h 40 min
 const DCC_MIN = 820
@@ -216,5 +216,70 @@ describe('autoPipeline matchScore', () => {
     const mp3 = { codec: 'mp3', duration: 1800, mp3SeekIndex: 'none', metadata: { size: 1, mtimeMs: 2 }, mp3Measured: { duration: 1890, size: 1, mtimeMs: 2 } }
     const li = { media: { title: 'Black Ice', duration: 3600, includedAudioFiles: [mp3, { ...mp3, mp3SeekIndex: 'xing' }] } }
     expect(itemForScoring(li).durationSec).to.equal(3690)
+  })
+})
+
+describe('autoPipeline matchScore fallbacks', () => {
+  it('regionForLocale maps AUDIBLE_LOCALE values and locale codes to audnexus regions', () => {
+    expect(regionForLocale('india')).to.equal('in')
+    expect(regionForLocale('UK')).to.equal('uk')
+    expect(regionForLocale('en_IN')).to.equal('in')
+    expect(regionForLocale('en-GB')).to.equal('uk')
+    expect(regionForLocale('fr_CA')).to.equal('ca')
+    expect(regionForLocale('germany')).to.equal('de')
+    expect(regionForLocale('Australia')).to.equal('au')
+    expect(regionForLocale('narnia')).to.equal(null)
+    expect(regionForLocale('')).to.equal(null)
+    expect(regionForLocale(null)).to.equal(null)
+  })
+
+  it('fileRegionOf reads the first audio file that names a locale', () => {
+    const li = { media: { includedAudioFiles: [{ metaTags: {} }, { metaTags: { tagAudibleLocale: 'india' } }] } }
+    expect(fileRegionOf(li)).to.equal('in')
+    expect(fileRegionOf({ media: { includedAudioFiles: [{ metaTags: {} }] } })).to.equal(null)
+    expect(fileRegionOf({})).to.equal(null)
+  })
+
+  it('isBlurbSubtitle tells marketing lines from subtitles', () => {
+    expect(isBlurbSubtitle('The spellbinding sequel to The Knight and the Moth from multi-million-copy bestseller Rachel Gillig')).to.equal(true)
+    expect(isBlurbSubtitle('From the author of The Silent Patient')).to.equal(true)
+    expect(isBlurbSubtitle('The instant #1 Sunday Times bestseller')).to.equal(true)
+    expect(isBlurbSubtitle('A LitRPG/Gamelit Adventure')).to.equal(false)
+    expect(isBlurbSubtitle('A Novel')).to.equal(false)
+    expect(isBlurbSubtitle('Stonewater Kingdom, Book 2')).to.equal(false)
+    expect(isBlurbSubtitle('')).to.equal(false)
+    expect(isBlurbSubtitle(null)).to.equal(false)
+  })
+
+  it('searchTitleFor drops (Unabridged), bracketed series tails and numbered series prefixes', () => {
+    const t = (title, series = []) => searchTitleFor(item({ title, series }))
+    expect(t('The Knave and the Moon (Unabridged)')).to.equal('The Knave and the Moon')
+    expect(t('The Knave and the Moon [Unabridged]')).to.equal('The Knave and the Moon')
+    expect(t('Black Ice (Book 3)')).to.equal('Black Ice')
+    expect(t('Red Rising (Red Rising Saga, #1)')).to.equal('Red Rising')
+    expect(t("Dungeon Crawler Carl 01 - Carl's Doomsday Scenario")).to.equal("Carl's Doomsday Scenario")
+    expect(t('Book 6 - The Eye of the Bedlam Bride')).to.equal('The Eye of the Bedlam Bride')
+    // titles that are not decorated stay as they are
+    expect(t("Harry Potter and the Philosopher's Stone", [{ name: 'Harry Potter', sequence: '1' }])).to.equal("Harry Potter and the Philosopher's Stone")
+    expect(t('1984')).to.equal('1984')
+    expect(t('The Knave and the Moon')).to.equal('The Knave and the Moon')
+  })
+
+  it('a blurb in the item subtitle does not lower the title score', () => {
+    const knave = item({ title: 'The Knave and the Moon', subtitle: 'The spellbinding sequel to The Knight and the Moth from multi-million-copy bestseller Rachel Gillig', authors: ['Rachel Gillig'], narrators: [], durationSec: 737 * 60 })
+    const score = scoreCandidate(knave, candidate({ title: 'The Knave and the Moon', subtitle: null, author: 'Rachel Gillig', narrator: 'Samantha Hydeson, Rupert Channing', duration: 738, series: null, asin: 'B0FTMVDL29' }))
+    expect(score.components.title).to.equal(1)
+    expect(score.confidence).to.be.at.least(95)
+  })
+
+  it('isOtherBook: a title that disagrees together with the author or the length', () => {
+    const dcc = item()
+    expect(isOtherBook(scoreCandidate(dcc, candidate()))).to.equal(false)
+    expect(isOtherBook(scoreCandidate(dcc, candidate({ title: 'A Totally Different Story', author: 'Somebody Else' })))).to.equal(true)
+    expect(isOtherBook(scoreCandidate(dcc, candidate({ title: 'A Totally Different Story', duration: DCC_MIN * 2 })))).to.equal(true)
+    // the same book under another title (author and length agree) is not plainly another book
+    expect(isOtherBook(scoreCandidate(dcc, candidate({ title: 'A Totally Different Story' })))).to.equal(false)
+    // the right title by another author is not "another book" either: it is scored and goes to review
+    expect(isOtherBook(scoreCandidate(dcc, candidate({ author: 'Somebody Else' })))).to.equal(false)
   })
 })

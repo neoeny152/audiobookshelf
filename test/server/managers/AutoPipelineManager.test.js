@@ -92,14 +92,14 @@ describe('AutoPipelineManager', () => {
     return Promise.resolve({ lines })
   }
 
-  function audioFilesFor(dir, size = 1000) {
+  function audioFilesFor(dir, size = 1000, metaTags = {}) {
     return [0, 1, 2, 3].map((i) => ({
       index: i + 1,
       ino: `ino-${Path.basename(dir)}-${i}`,
       duration: FILE_SEC,
       exclude: false,
       mimeType: 'audio/mpeg',
-      metaTags: {},
+      metaTags: { ...metaTags },
       metadata: { filename: `part${i}.mp3`, ext: '.mp3', path: `${dir.replace(/\\/g, '/')}/part${i}.mp3`, relPath: `part${i}.mp3`, size }
     }))
   }
@@ -117,9 +117,9 @@ describe('AutoPipelineManager', () => {
     return dir
   }
 
-  async function createItem({ title = 'Dungeon Crawler Carl', asin = null, chapters, dir = itemDir, ebook = false, narrators = ['Jeff Hays'] } = {}) {
-    const audioFiles = audioFilesFor(dir)
-    const book = await Database.bookModel.create({ title, asin, audioFiles, tags: [], narrators, genres: [], chapters: chapters || scannerChapters(), duration: T, ebookFile: ebook ? { ino: 'ebook', metadata: { filename: 'b.epub', path: `${dir}/b.epub` }, ebookFormat: 'epub' } : null })
+  async function createItem({ title = 'Dungeon Crawler Carl', asin = null, chapters, dir = itemDir, ebook = false, narrators = ['Jeff Hays'], locale = null, subtitle = null } = {}) {
+    const audioFiles = audioFilesFor(dir, 1000, locale ? { tagAudibleLocale: locale } : {})
+    const book = await Database.bookModel.create({ title, subtitle, asin, audioFiles, tags: [], narrators, genres: [], chapters: chapters || scannerChapters(), duration: T, ebookFile: ebook ? { ino: 'ebook', metadata: { filename: 'b.epub', path: `${dir}/b.epub` }, ebookFormat: 'epub' } : null })
     const libraryFiles = audioFiles.map((af) => ({ ino: af.ino, fileType: 'audio', isSupplementary: null, metadata: af.metadata }))
     const li = await Database.libraryItemModel.create({ title, libraryFiles, mediaId: book.id, mediaType: 'book', libraryId, libraryFolderId: folderId, path: dir.replace(/\\/g, '/'), relPath: Path.basename(dir), isFile: false, isMissing: false })
     const author = await Database.authorModel.create({ name: 'Matt Dinniman', libraryId })
@@ -241,8 +241,19 @@ describe('AutoPipelineManager', () => {
     bookFinder = {
       results: [candidate()],
       chapters: audibleChapters(),
+      /** ASIN lookups: asin -> { region, book } | 'missing' (no region has it) | 'error' (the library region fails); any other ASIN is a US book like candidate() */
+      asins: {},
       search: sinon.spy(async () => bookFinder.results.map((r) => ({ ...r }))),
-      findChapters: sinon.spy(async () => bookFinder.chapters)
+      findChapters: sinon.spy(async () => bookFinder.chapters),
+      findAudibleAsin: sinon.spy(async (asin, preferred) => {
+        const first = preferred[0] || 'us'
+        const entry = bookFinder.asins[asin]
+        if (entry === 'missing') return { region: null, book: null, tried: ['us', 'in', 'uk'].map((region) => ({ region, status: 'not-found' })) }
+        if (entry === 'error') return { region: null, book: null, tried: [{ region: first, status: 'error' }] }
+        if (entry === 'error-elsewhere') return { region: null, book: null, tried: [{ region: first, status: 'not-found' }, { region: 'de', status: 'error' }] }
+        const { region, book } = entry || { region: 'us', book: candidate({ asin }) }
+        return { region, book: { ...book }, tried: [{ region: first, status: region === first ? 'found' : 'not-found' }, ...(region === first ? [] : [{ region, status: 'found' }])] }
+      })
     }
     // what the fake Whisper hears: the chapter title right after each start
     speech = { busyCalls: 0, failCalls: 0, late: new Set(), headingFor: (start) => BOOK_TITLES[BOOK_STARTS.findIndex((s) => Math.abs(s - start) < 0.01)] || 'Something else' }
@@ -470,14 +481,151 @@ describe('AutoPipelineManager', () => {
       expect(stateOf(id)).to.include({ status: 'needs-review', reason: 'match: ambiguous' })
     })
 
-    it('never matches an item that already has an ASIN, and uses that ASIN for the chapters', async () => {
+    it('never matches an item that already has an ASIN of its library region, and uses that ASIN for the chapters', async () => {
       const id = await createItem({ asin: 'B0MANUAL01' })
       await addItems([id])
       await runAll()
       expect(bookFinder.search.called).to.equal(false)
-      expect(stateOf(id).match).to.deep.equal({ result: 'existing-asin', asin: 'B0MANUAL01' })
+      expect(bookFinder.findAudibleAsin.firstCall.args).to.deep.equal(['B0MANUAL01', ['us']])
+      expect(stateOf(id).match).to.include({ result: 'existing-asin', asin: 'B0MANUAL01', path: 'asin-region', region: 'us', confidence: 100 })
       expect(bookFinder.findChapters.calledOnceWith('B0MANUAL01', 'us')).to.equal(true)
       expect((await getItem(id)).media.asin).to.equal('B0MANUAL01')
+      expect(events('item_updated').length).to.equal(1) // the chapters only
+    })
+
+    it('an ASIN from another Audible store is looked up there (file locale first), applied, and that region gives the chapters', async () => {
+      const blurb = 'The spellbinding sequel to The Knight and the Moth from multi-million-copy bestseller Matt Dinniman'
+      bookFinder.asins = { B0INDIA001: { region: 'in', book: candidate({ asin: 'B0INDIA001', subtitle: blurb, publisher: 'Indian Publisher' }) } }
+      const id = await createItem({ asin: 'B0INDIA001', locale: 'india', subtitle: blurb })
+      await setLibrarySettings({ autoEpub: false })
+      await addItems([id])
+      await runAll()
+      const state = stateOf(id)
+      expect(bookFinder.findAudibleAsin.firstCall.args).to.deep.equal(['B0INDIA001', ['us', 'in']])
+      expect(bookFinder.search.called).to.equal(false)
+      expect(state.match).to.include({ result: 'matched', asin: 'B0INDIA001', path: 'asin-other-region', region: 'in', applied: true, clearedSubtitle: blurb })
+      expect(state.match.confidence).to.be.at.least(95)
+      expect(state.match.paths).to.deep.equal([{ path: 'asin-other-region', region: 'in', result: 'matched', confidence: state.match.confidence }])
+      expect(bookFinder.findChapters.calledOnceWith('B0INDIA001', 'in')).to.equal(true)
+      expect(state.chapters).to.include({ result: 'applied' })
+      expect(state.chapters.source).to.include({ asin: 'B0INDIA001', region: 'in', kind: 'aligned' })
+      const li = await getItem(id)
+      expect(li.media.asin).to.equal('B0INDIA001')
+      expect(li.media.publisher).to.equal('Indian Publisher')
+      // the blurb from the tags is gone, and the match's blurb was not written
+      expect(li.media.subtitle).to.equal(null)
+    })
+
+    it('a bogus ASIN (no Audible region has it) falls back to a title search, whose match replaces it', async () => {
+      bookFinder.asins = { B0BOGUS001: 'missing' }
+      const id = await createItem({ asin: 'B0BOGUS001', title: 'Dungeon Crawler Carl (Unabridged)' })
+      await setLibrarySettings({ autoEpub: false })
+      await addItems([id])
+      await runAll()
+      const state = stateOf(id)
+      expect(bookFinder.search.firstCall.args.slice(1, 4)).to.deep.equal(['audible', 'Dungeon Crawler Carl', 'Matt Dinniman'])
+      expect(state.match).to.include({ result: 'matched', asin: ASIN, path: 'title-search', region: 'us', applied: true, replacedAsin: 'B0BOGUS001', existingAsin: 'B0BOGUS001' })
+      expect(state.match.asinCheck).to.deep.equal({ asin: 'B0BOGUS001', result: 'not-found' })
+      expect(state.match.paths.map((p) => p.path)).to.deep.equal(['asin', 'title-search'])
+      expect((await getItem(id)).media.asin).to.equal(ASIN)
+      expect(bookFinder.findChapters.calledOnceWith(ASIN, 'us')).to.equal(true)
+      expect(state.chapters.result).to.equal('applied')
+    })
+
+    it('an ASIN of another book is replaced by a confident title match', async () => {
+      bookFinder.asins = { B0OTHER001: { region: 'us', book: candidate({ asin: 'B0OTHER001', title: 'A Totally Different Story', author: 'Somebody Else' }) } }
+      const id = await createItem({ asin: 'B0OTHER001' })
+      await setLibrarySettings({ autoEpub: false })
+      await addItems([id])
+      await runAll()
+      const state = stateOf(id)
+      expect(state.match).to.include({ result: 'matched', asin: ASIN, path: 'title-search', replacedAsin: 'B0OTHER001' })
+      expect(state.match.asinCheck).to.include({ asin: 'B0OTHER001', result: 'other-book', region: 'us' })
+      expect((await getItem(id)).media.asin).to.equal(ASIN)
+    })
+
+    it('an ASIN that cannot be checked (Audible lookup fails) is kept as before', async () => {
+      bookFinder.asins = { B0MANUAL01: 'error' }
+      const id = await createItem({ asin: 'B0MANUAL01' })
+      await addItems([id])
+      await runAll()
+      expect(bookFinder.search.called).to.equal(false)
+      expect(stateOf(id).match).to.include({ result: 'existing-asin', asin: 'B0MANUAL01', path: 'asin-unverified' })
+      expect((await getItem(id)).media.asin).to.equal('B0MANUAL01')
+    })
+
+    it('an ASIN missing from the library region while another region fails is retried, not replaced', async () => {
+      bookFinder.asins = { B0MANUAL01: 'error-elsewhere' }
+      const id = await createItem({ asin: 'B0MANUAL01' })
+      await addItems([id])
+      await manager.drain()
+      clock += 60 * 1000
+      await manager.drain()
+      expect(stateOf(id)).to.include({ status: 'queued', step: 'matching', attempts: 1 })
+      expect(stateOf(id).reason).to.match(/^retrying after an error: the ASIN B0MANUAL01 lookup failed in region\(s\) de/)
+      expect(bookFinder.search.called).to.equal(false)
+      expect((await getItem(id)).media.asin).to.equal('B0MANUAL01')
+    })
+
+    it('an other-store edition below the threshold: the library-region title match is applied, and the chapters come from the edition whose runtime fits the file', async () => {
+      // the file's own edition (India) under another author spelling: scored 60, not plainly another book
+      bookFinder.asins = { B0INDIA001: { region: 'in', book: candidate({ asin: 'B0INDIA001', author: 'Somebody Else' }) } }
+      const usEdition = audibleChapters({ starts: [0, 640, 1540, 2340, 3240], runtimeMs: (T + 160) * 1000 })
+      bookFinder.findChapters = sinon.spy(async (asin, region) => (asin === 'B0INDIA001' && region === 'in' ? audibleChapters() : usEdition))
+      const id = await createItem({ asin: 'B0INDIA001', locale: 'india' })
+      await setLibrarySettings({ autoEpub: false })
+      await addItems([id])
+      await runAll()
+      const state = stateOf(id)
+      expect(state.match).to.include({ result: 'matched', asin: ASIN, path: 'title-search', region: 'us', replacedAsin: 'B0INDIA001' })
+      expect(state.match.fileEdition).to.deep.equal({ asin: 'B0INDIA001', region: 'in' })
+      expect(bookFinder.findChapters.args).to.deep.equal([
+        [ASIN, 'us'],
+        ['B0INDIA001', 'in']
+      ])
+      expect(state.chapters.source).to.include({ asin: 'B0INDIA001', region: 'in', kind: 'aligned' })
+      expect(state.chapters.result).to.equal('applied')
+      expect((await getItem(id)).media.chapters.map((c) => c.start)).to.deep.equal(BOOK_STARTS)
+    })
+
+    it('without an ASIN, a book only the file region knows is found by a title search there', async () => {
+      bookFinder.search = sinon.spy(async (li, provider) => (provider === 'audible.uk' ? [candidate({ asin: 'B0UKONLY01' })] : []))
+      const id = await createItem({ locale: 'uk' })
+      await setLibrarySettings({ autoEpub: false })
+      await addItems([id])
+      await runAll()
+      const state = stateOf(id)
+      expect(bookFinder.search.args.map((a) => a[1])).to.include.members(['audible', 'audible.uk'])
+      expect(state.match).to.include({ result: 'matched', asin: 'B0UKONLY01', path: 'title-search-file-region', region: 'uk' })
+      expect(bookFinder.findChapters.calledOnceWith('B0UKONLY01', 'uk')).to.equal(true)
+    })
+
+    it('a bogus ASIN and no confident title match: review with the candidates, nothing written', async () => {
+      bookFinder.asins = { B0BOGUS001: 'missing' }
+      bookFinder.results = [candidate({ title: 'Another Book', asin: 'B0WRONG002' })]
+      const id = await createItem({ asin: 'B0BOGUS001' })
+      await addItems([id])
+      await runAll()
+      const state = stateOf(id)
+      expect(state).to.include({ status: 'needs-review', reason: 'match: low-confidence' })
+      expect(state.match).to.include({ result: 'needs-review', path: 'title-search', existingAsin: 'B0BOGUS001' })
+      expect(state.match.candidates.map((c) => c.asin)).to.deep.equal(['B0WRONG002'])
+      expect(state.match.candidates[0]).to.include({ path: 'title-search', region: 'us' })
+      expect((await getItem(id)).media.asin).to.equal('B0BOGUS001')
+      expect(bookFinder.findChapters.called).to.equal(false)
+      expect(events('item_updated')).to.have.length(0)
+    })
+
+    it('a dry run records which path would match and writes nothing', async () => {
+      bookFinder.asins = { B0INDIA001: { region: 'in', book: candidate({ asin: 'B0INDIA001' }) } }
+      bookFinder.findChapters = sinon.spy(async () => audibleChapters())
+      await setLibrarySettings({ mode: 'dryRun', autoEpub: false })
+      const id = await createItem({ asin: 'B0INDIA001', locale: 'india' })
+      await addItems([id])
+      await runAll()
+      expect(stateOf(id).match.would).to.match(/^would match B0INDIA001 \(asin-other-region, region in\) at \d+ %$/)
+      expect(bookFinder.findChapters.calledOnceWith('B0INDIA001', 'in')).to.equal(true)
+      expect(events('item_updated')).to.have.length(0)
     })
 
     it('does not overwrite an ASIN set while the search ran', async () => {

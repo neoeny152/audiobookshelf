@@ -118,6 +118,56 @@ class Audible {
   }
 
   /**
+   * Fork: an ASIN lookup that tells "not in this region" apart from a failed request.
+   *
+   * @param {string} asin
+   * @param {string} region - us, uk, ...
+   * @param {number} [timeout] response timeout in ms
+   * @returns {Promise<{status: 'found'|'not-found'|'error', item: Object|null}>} item: the raw audnexus book
+   */
+  async asinLookup(asin, region, timeout = this.#responseTimeout) {
+    if (!asin || !isValidASIN(String(asin).toUpperCase())) return { status: 'not-found', item: null }
+    if (!timeout || isNaN(timeout)) timeout = this.#responseTimeout
+    const url = `https://api.audnex.us/books/${encodeURIComponent(String(asin).toUpperCase())}${region ? `?region=${encodeURIComponent(region)}` : ''}`
+    try {
+      const res = await axios.get(url, { timeout })
+      return res?.data?.asin ? { status: 'found', item: res.data } : { status: 'not-found', item: null }
+    } catch (error) {
+      const status = error?.response?.status
+      // audnexus: 404 REGION_UNAVAILABLE / not found, 400 for an ASIN it does not accept
+      if (status === 404 || status === 400) return { status: 'not-found', item: null }
+      Logger.warn(`[Audible] ASIN lookup ${asin}/${region || 'us'} failed: ${error.message}`)
+      return { status: 'error', item: null }
+    }
+  }
+
+  /**
+   * Fork: look an ASIN up in the preferred regions first, then in every other Audible region. Rips from another
+   * Audible store carry that store's ASIN, which the library's region does not know.
+   *
+   * @param {string} asin
+   * @param {string[]} preferred - regions to try first, in order (the library's, then the one the file names)
+   * @param {number} [timeout]
+   * @returns {Promise<{region: string|null, item: Object|null, tried: {region: string, status: string}[]}>}
+   */
+  async findAsinInRegions(asin, preferred = [], timeout = this.#responseTimeout) {
+    const regions = [...new Set([...preferred.filter((r) => this.regionMap[r]), ...Object.keys(this.regionMap)])]
+    const tried = []
+    // the first preferred region alone (the usual case finds it there), the rest at once
+    const [first, ...rest] = regions
+    const firstResult = await this.asinLookup(asin, first, timeout)
+    tried.push({ region: first, status: firstResult.status })
+    if (firstResult.item) return { region: first, item: firstResult.item, tried }
+    const results = await Promise.all(rest.map((r) => this.asinLookup(asin, r, timeout)))
+    let found = null
+    rest.forEach((r, i) => {
+      tried.push({ region: r, status: results[i].status })
+      if (!found && results[i].item) found = { region: r, item: results[i].item }
+    })
+    return { region: found?.region || null, item: found?.item || null, tried }
+  }
+
+  /**
    *
    * @param {string} title
    * @param {string} author
@@ -142,6 +192,17 @@ class Audible {
     if (!items.length && isValidASIN(title.toUpperCase())) {
       const item = await this.asinSearch(title, region, timeout)
       if (item) items.push(item)
+    }
+
+    // Fork: an ASIN from another Audible store (a rip from audible.in, .co.uk, ...) is not found in the library's
+    // region; look for it in the other regions before falling back to a title search for the ASIN text
+    const asinQuery = [asin, title].find((v) => typeof v === 'string' && isValidASIN(v.toUpperCase()))
+    if (!items.length && asinQuery) {
+      const found = await this.findAsinInRegions(asinQuery, [region || 'us'], timeout)
+      if (found.item) {
+        Logger.info(`[Audible] ASIN ${asinQuery} is not in region "${region || 'us'}", found in "${found.region}"`)
+        items.push({ ...found.item, region: found.item.region || found.region })
+      }
     }
 
     if (!items.length) {

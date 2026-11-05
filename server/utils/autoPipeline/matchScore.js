@@ -292,6 +292,111 @@ function pickMatch(item, candidates, minConfidence) {
   return { result: 'matched', reason: null, confidence: best.score.confidence, asin: best.score.asin, candidate: best.source, candidates: top }
 }
 
+//
+// Fork: fallbacks when the book's ASIN is not found in the library's Audible region
+//
+
+/** Audible regions (audnexus) by the AUDIBLE_LOCALE values rippers write, and locale codes */
+const LOCALE_REGIONS = Object.freeze({
+  us: 'us',
+  usa: 'us',
+  'united states': 'us',
+  uk: 'uk',
+  gb: 'uk',
+  'united kingdom': 'uk',
+  ca: 'ca',
+  canada: 'ca',
+  au: 'au',
+  australia: 'au',
+  in: 'in',
+  india: 'in',
+  de: 'de',
+  germany: 'de',
+  deutschland: 'de',
+  fr: 'fr',
+  france: 'fr',
+  it: 'it',
+  italy: 'it',
+  es: 'es',
+  spain: 'es',
+  jp: 'jp',
+  japan: 'jp'
+})
+
+/**
+ * @param {string|null} locale - AUDIBLE_LOCALE tag ("india", "uk", "en_IN", "en-GB")
+ * @returns {string|null} audnexus region
+ */
+function regionForLocale(locale) {
+  if (typeof locale !== 'string' || !locale.trim()) return null
+  const v = locale.trim().toLowerCase()
+  if (LOCALE_REGIONS[v]) return LOCALE_REGIONS[v]
+  // en_IN, en-GB, fr_CA
+  const country = v.split(/[_-]/).pop()
+  return LOCALE_REGIONS[country] || null
+}
+
+/**
+ * The Audible locale named in the item's audio file tags, first file that has one.
+ *
+ * @param {import('../../models/LibraryItem')} libraryItem - expanded
+ * @returns {string|null} audnexus region
+ */
+function fileRegionOf(libraryItem) {
+  for (const af of libraryItem?.media?.includedAudioFiles || []) {
+    const region = regionForLocale(af?.metaTags?.tagAudibleLocale)
+    if (region) return region
+  }
+  return null
+}
+
+/**
+ * A subtitle that is a marketing line, not a subtitle ("The spellbinding sequel to The Knight and the Moth from
+ * multi-million-copy bestseller ..."). Some Audible stores and rips put the blurb there.
+ *
+ * @param {string|null} subtitle
+ * @returns {boolean}
+ */
+function isBlurbSubtitle(subtitle) {
+  if (typeof subtitle !== 'string' || !subtitle.trim()) return false
+  const s = subtitle.trim()
+  if (/\b(best-?sell(ing|er)s?|sequel to|million[- ]copy|copies sold|author of|from the (author|creator)|award[- ]winning|instant (no\.? ?1|#1|number one)|sunday times|new york times|must-read|spellbinding|unmissable|gripping|page-turner)\b/i.test(s)) return true
+  return s.split(/\s+/).length > 12
+}
+
+/**
+ * The title to search Audible with: without "(Unabridged)", file types, series and book number decorations.
+ *
+ * @param {ScoringItem} item
+ * @returns {string}
+ */
+function searchTitleFor(item) {
+  const original = String(item.title || '').trim()
+  let t = original
+    .replace(/[([{]\s*(un)?abridged\s*[)\]}]/gi, ' ')
+    .replace(/[\s,:-]+(un)?abridged\s*$/i, ' ')
+    // a bracketed tail with a book number or series: "Black Ice (Book 3)", "Title [Series #2]"
+    .replace(/\s*[([{][^)\]}]*(\bbook\b|\bbk\b|\bvol\b|\bvolume\b|\bseries\b|#\s*\d|\b\d{1,3}\b)[^)\]}]*[)\]}]\s*$/i, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  // a series prefix with a book number: "Dungeon Crawler Carl 01 - Carl's Doomsday Scenario", "Series, Book 2 - Title"
+  const dash = t.match(/^(.+?\d.*?)\s+[-–—]\s+(.+)$/)
+  if (dash && /[a-z]{2,}/i.test(dash[2]) && titleNumbers(dash[1]).length) t = dash[2].trim()
+  // "Book 3 - Title", "03. Title"
+  t = t.replace(/^\s*(?:book|bk|vol|volume)?\.?\s*#?\d{1,3}(?:\.\d+)?\s*[-–—.:)]+\s*/i, '').trim()
+  return /[a-z0-9]/i.test(t) ? t : original
+}
+
+/**
+ * A looked-up ASIN that is plainly another book: its title disagrees and so does the author or the length.
+ *
+ * @param {ReturnType<typeof scoreCandidate>} score
+ * @returns {boolean}
+ */
+function isOtherBook(score) {
+  return score.caps.includes(CAPS.TITLE.why) && (score.caps.includes(CAPS.AUTHOR.why) || score.caps.includes(CAPS.EDITION.why))
+}
+
 module.exports = {
   WEIGHTS,
   CAPS,
@@ -302,5 +407,10 @@ module.exports = {
   titleVariants,
   titleNumbers,
   scoreCandidate,
-  pickMatch
+  pickMatch,
+  regionForLocale,
+  fileRegionOf,
+  isBlurbSubtitle,
+  searchTitleFor,
+  isOtherBook
 }
