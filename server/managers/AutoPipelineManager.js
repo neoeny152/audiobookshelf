@@ -10,6 +10,7 @@ const TaskManager = require('./TaskManager')
 const ChapterbotEpubManager = require('./ChapterbotEpubManager')
 const chapterbotClient = require('../utils/chapterbotClient')
 const chapterbotSpeech = require('../utils/chapterbotSpeech')
+const chapterSpeechCheck = require('../utils/chapterSpeechCheck')
 const chapterSnap = require('../utils/chapterSnap')
 const chapterSnapRunner = require('../utils/chapterSnapRunner')
 const { applyChapters, isValidChapterPayload } = require('../utils/applyChapters')
@@ -1448,35 +1449,8 @@ class AutoPipelineManager extends EventEmitter {
     } catch {
       return { rechecked: 0, confirmed: 0, failed: false }
     }
-    let confirmed = 0
-    let failed = false
-    let rechecked = 0
     // whole chunks per request, like the speech check (a sidecar with WORKERS > 1 runs their clips in parallel)
-    for (let k = 0; k < targets.length; k += SPEECH_CHUNK) {
-      check()
-      const chunk = targets.slice(k, k + SPEECH_CHUNK)
-      let results
-      try {
-        ;({ results } = await this.speechClient.verify({ files, starts: chunk.map((t) => t.at), beforeSec: 1, afterSec: chapterPlan.RECHECK_CLIP_SEC, signal, timeoutMs: this.timing.speechChunkDeadlineMs }))
-      } catch (error) {
-        check()
-        Logger.warn(`[AutoPipeline] Heading recheck stopped: ${error.message}`)
-        failed = true
-        break
-      }
-      for (const t of chunk) {
-        const r = (results || []).find((x) => Math.abs(x.start - t.at) < 0.001)
-        const first = speech[String(t.index)]
-        if (!r || !first?.speech) continue
-        rechecked++
-        const rest = chapterbotSpeech.textAfterAnchor(r.after, first.speech.before)
-        const verdict = rest === null ? null : chapterbotSpeech.assessSpeech(titles[t.index], first.speech.before, rest)
-        const kept = chapterPlan.acceptRecheck(first.speech, verdict, t.at)
-        if (kept.heading === true || kept.heard) confirmed++
-        speech[String(t.index)] = { ...first, speech: kept }
-      }
-    }
-    return { rechecked, confirmed, failed }
+    return chapterSpeechCheck.recheckHeadings({ chapters: pre.snap.chapters, speech, titles, files, client: this.speechClient, signal, timeoutMs: this.timing.speechChunkDeadlineMs, check })
   }
 
   /**

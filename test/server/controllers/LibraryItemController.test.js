@@ -483,6 +483,72 @@ describe('LibraryItemController', () => {
       }
     })
 
+    it('speech checks snapped starts without a silence analysis, listens again where nothing was heard, and finds a title shift', async () => {
+      const requests = []
+      const server = http.createServer((req, res) => {
+        const chunks = []
+        req.on('data', (c) => chunks.push(c))
+        req.on('end', () => {
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+          requests.push({ url: req.url, body })
+          const results = body.starts.map((start) => {
+            // the narrator reads only the number, one behind the titles; Whisper drops "Two." at 1500 after the pause
+            if (Math.abs(start - 500) < 0.001) return { start, before: 'and it was over.', after: 'One. The rain had not stopped.' }
+            if (Math.abs(start - 1500) < 0.001) return { start, before: 'and it was over.', after: 'The rain had not stopped.' }
+            if (Math.abs(start - 2500) < 0.001) return { start, before: 'and it was over.', after: 'Three. The rain had not stopped.' }
+            // the context clip from 2.5 s before the pause at 1500
+            return { start, before: '', after: 'and it was over. Two. The rain had not stopped.' }
+          })
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ model: 'base.en', results }))
+        })
+      })
+      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+      chapterbotClient.configure({ CHAPTERBOT_URL: `http://127.0.0.1:${server.address().port}`, CHAPTERBOT_TOKEN: 'controller-test-token-123456', CHAPTERBOT_PATH_MAP: '/books=' })
+      try {
+        const libraryItem = await Database.libraryItemModel.getExpandedById(bookItemId)
+        const detect = sinon.stub(ffmpegHelpers, 'detectSilences').resolves({ lines: [] })
+        const res = fakeResponse()
+        const titles = ['Chapter 1', 'Chapter 2', 'Chapter 3', 'Chapter 4']
+        const body = { chapters: [500, 1500, 2500].map((start, i) => ({ index: i + 1, title: titles[i + 1], start, pause: { start: start - 1, end: start + 1 } })) }
+        await LibraryItemController.speechCheckChapters.bind(apiRouter)({ user: user(), libraryItem, body, params: { id: libraryItem.id } }, res)
+        expect(res.statusCode).to.equal(200)
+        const result = res.json.firstCall.args[0]
+        expect(detect.called).to.equal(false)
+        // one call for the three starts, one second listen for the start where nothing was heard
+        expect(requests.map((r) => r.body.starts)).to.deep.equal([[500, 1500, 2500], [1496.5]])
+        expect(result.unchecked).to.deep.equal([])
+        expect(result.chapters.map((c) => [c.index, c.speech.heard])).to.deep.equal([
+          [1, 'Chapter 1'],
+          [2, 'Chapter 2'],
+          [3, 'Chapter 3']
+        ])
+
+        const rt = fakeResponse()
+        const all = [{ index: 0, title: titles[0], start: 0 }, ...result.chapters.map((c) => ({ index: c.index, title: titles[c.index], start: body.chapters[c.index - 1].start, speech: c.speech }))]
+        await LibraryItemController.retitleChapters.bind(apiRouter)({ user: user(), libraryItem, body: { chapters: all }, params: { id: libraryItem.id } }, rt)
+        const retitle = rt.json.firstCall.args[0]
+        expect(retitle.offset).to.equal(1)
+        expect(retitle.rows.map((r) => [r.index, r.to, r.confident])).to.deep.equal([
+          // 500 s before chapter 1 with no heading: maybe an unannounced prologue, only a suggestion
+          [0, 'Prologue', false],
+          [1, 'Chapter 1', true],
+          [2, 'Chapter 2', true],
+          [3, 'Chapter 3', true]
+        ])
+
+        const bad = fakeResponse()
+        await LibraryItemController.speechCheckChapters.bind(apiRouter)({ user: user(), libraryItem, body: { chapters: Array.from({ length: 16 }, (_, i) => ({ index: i + 1, start: i })) }, params: { id: libraryItem.id } }, bad)
+        expect(bad.statusCode).to.equal(400)
+        const denied = fakeResponse()
+        await LibraryItemController.speechCheckChapters.bind(apiRouter)({ user: user(false), libraryItem, body, params: { id: libraryItem.id } }, denied)
+        expect(denied.sendStatus.calledWith(403)).to.equal(true)
+      } finally {
+        chapterbotClient.configure({})
+        await new Promise((resolve) => server.close(resolve))
+      }
+    })
+
     it('returns a proposal for the item chapters and saves nothing', async () => {
       const libraryItem = await Database.libraryItemModel.getExpandedById(bookItemId)
       const detect = sinon.stub(ffmpegHelpers, 'detectSilences').callsFake(async (params) => ({ lines: silenceLines(params) }))

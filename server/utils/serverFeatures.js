@@ -30,6 +30,9 @@ const { version } = require('../../package.json')
  *
  * Optional features, only listed while they work (see utils/chapterbotClient.js advertisedFeatures):
  * - chapterbotVerify: POST /api/items/:id/chapters/snap accepts options.verify = true (Whisper speech check)
+ * - chapterSpeechCheck: POST /api/items/:id/chapters/speech (speech check of snapped starts, without a new silence
+ *   analysis or the wide heading search) and POST /api/items/:id/chapters/retitle (title shift from the heard headings).
+ *   Listed together with chapterbotVerify.
  * - chapterbotEpub: POST /api/items/:id/epub, GET and DELETE /api/items/:id/epub/:jobId (EPUB from audio)
  * - chapterbotEpubCurrent: GET /api/items/:id/epub returns the item's current EPUB job without a job id (any user who
  *   can access the item), and chapterbot_epub_updated socket events carry its progress to everyone who can see the
@@ -43,7 +46,7 @@ const { version } = require('../../package.json')
  *   ABS_AUTO_PIPELINE=1 (see managers/AutoPipelineManager.js).
  */
 const SERVER_FEATURES = Object.freeze(['batchEpisodes', 'libraryDownloadPost', 'readAlong', 'mp3SeekIndex', 'duplicateItems', 'transcripts'])
-const OPTIONAL_FEATURES = Object.freeze(['chapterbotVerify', 'chapterbotEpub', 'chapterbotEpubCurrent', 'transcriptsGenerate', 'autoPipeline'])
+const OPTIONAL_FEATURES = Object.freeze(['chapterbotVerify', 'chapterSpeechCheck', 'chapterbotEpub', 'chapterbotEpubCurrent', 'transcriptsGenerate', 'autoPipeline'])
 
 /**
  * The optional features that are available right now.
@@ -54,6 +57,7 @@ const OPTIONAL_FEATURES = Object.freeze(['chapterbotVerify', 'chapterbotEpub', '
  */
 function availableOptionalFeatures(chapterbotFeatures = [], { autoPipeline = false } = {}) {
   const features = [...chapterbotFeatures]
+  if (chapterbotFeatures.includes('chapterbotVerify')) features.push('chapterSpeechCheck')
   if (chapterbotFeatures.includes('chapterbotEpub')) features.push('chapterbotEpubCurrent', 'transcriptsGenerate')
   if (autoPipeline) features.push('autoPipeline')
   return features

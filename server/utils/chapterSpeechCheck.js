@@ -1,0 +1,109 @@
+/**
+ * Speech check of chapter starts that are already snapped (the chapter editor after Snap to audio, and the auto
+ * pipeline): what Whisper hears at each start, without analysing the silence again, then a second listen from the
+ * sentence before at starts where no heading was heard (Whisper drops a short "36." after a pause), and the title
+ * shift the heard headings show (chapterPlan.retitleFromSpeech).
+ *
+ * Short clips only: no wide heading search (chapterLocate). The sidecar transcribes the clips of a request in
+ * parallel when it runs with WORKERS > 1.
+ */
+const chapterbotClient = require('./chapterbotClient')
+const chapterbotSpeech = require('./chapterbotSpeech')
+const chapterPlan = require('./autoPipeline/chapterPlan')
+const Logger = require('../Logger')
+
+/** Starts per POST /api/items/:id/chapters/speech request (one sidecar call, clips in parallel) */
+const MAX_SPEECH_STARTS = 15
+
+/**
+ * The second listen (chapterPlan.recheckTargets): a clip from RECHECK_CONTEXT_SEC before the pause, cut after the
+ * words the first before clip ended with (chapterbotSpeech.textAfterAnchor). Verdicts are replaced in `speech` only
+ * when a heading is heard (chapterPlan.acceptRecheck).
+ *
+ * @param {Object} params
+ * @param {{index: number, title: string, proposedStart: number, pause?: Object, speech?: Object, retitle?: Object}[]} params.chapters
+ * @param {Object<string, {speech: Object, confidence?: string|null}>} params.speech - by index, changed in place
+ * @param {string[]} params.titles - titles to check against, by index
+ * @param {Object[]} params.files - mapped sidecar files
+ * @param {Object} [params.client]
+ * @param {AbortSignal|null} [params.signal]
+ * @param {number} [params.timeoutMs]
+ * @param {() => void} [params.check] - throws to stop between batches
+ * @returns {Promise<{rechecked: number, confirmed: number, failed: boolean}>}
+ */
+async function recheckHeadings({ chapters, speech, titles, files, client = chapterbotClient, signal = null, timeoutMs = 600000, check = () => {} }) {
+  const targets = chapterPlan.recheckTargets({ chapters })
+  let rechecked = 0
+  let confirmed = 0
+  let failed = false
+  for (let k = 0; k < targets.length; k += MAX_SPEECH_STARTS) {
+    check()
+    const chunk = targets.slice(k, k + MAX_SPEECH_STARTS)
+    let results
+    try {
+      ;({ results } = await client.verify({ files, starts: chunk.map((t) => t.at), beforeSec: 1, afterSec: chapterPlan.RECHECK_CLIP_SEC, signal, timeoutMs }))
+    } catch (error) {
+      check()
+      Logger.warn(`[ChapterSpeechCheck] Heading recheck stopped: ${error.message}`)
+      failed = true
+      break
+    }
+    for (const t of chunk) {
+      const r = (results || []).find((x) => Math.abs(x.start - t.at) < 0.001)
+      const first = speech[String(t.index)]
+      if (!r || !first?.speech) continue
+      rechecked++
+      const rest = chapterbotSpeech.textAfterAnchor(r.after, first.speech.before)
+      const verdict = rest === null ? null : chapterbotSpeech.assessSpeech(titles[t.index], first.speech.before, rest)
+      const kept = chapterPlan.acceptRecheck(first.speech, verdict, t.at)
+      if (kept.heading === true || kept.heard) confirmed++
+      speech[String(t.index)] = { ...first, speech: kept }
+    }
+  }
+  return { rechecked, confirmed, failed }
+}
+
+/**
+ * Validate the chapters of a speech check or retitle request.
+ *
+ * @param {*} value
+ * @param {number} T - book duration
+ * @param {{max: number, withSpeech?: boolean}} opts
+ * @returns {{index: number, title: string, start: number, pause: {start: number, end: number}|null, speech: Object|null}[]}
+ * @throws {Error} with a message for a 400
+ */
+function validateSpeechChapters(value, T, { max, withSpeech = false }) {
+  if (!Array.isArray(value) || !value.length) throw new Error('chapters must be a non-empty array')
+  if (value.length > max) throw new Error(`at most ${max} chapters per request`)
+  const seen = new Set()
+  return value.map((c, i) => {
+    if (!c || typeof c !== 'object') throw new Error(`chapters[${i}] is not an object`)
+    const index = c.index
+    if (!Number.isInteger(index) || index < 0 || index > 100000 || seen.has(index)) throw new Error(`chapters[${i}].index is invalid`)
+    seen.add(index)
+    const start = Number(c.start)
+    if (!Number.isFinite(start) || start < 0 || start > T + 1) throw new Error(`chapters[${i}].start is invalid`)
+    const title = typeof c.title === 'string' ? c.title.slice(0, 500) : ''
+    let pause = null
+    if (c.pause && typeof c.pause === 'object' && Number.isFinite(Number(c.pause.start)) && Number.isFinite(Number(c.pause.end))) {
+      pause = { start: Number(c.pause.start), end: Number(c.pause.end) }
+    }
+    let speech = null
+    if (withSpeech && c.speech && typeof c.speech === 'object') {
+      const s = c.speech
+      const text = (v) => (typeof v === 'string' ? v.slice(0, 1000) : '')
+      speech = {
+        heading: s.heading === true,
+        late: s.late === true,
+        early: s.early === true,
+        heard: typeof s.heard === 'string' ? s.heard.slice(0, 100) : null,
+        expected: s.expected !== false,
+        before: text(s.before),
+        after: text(s.after)
+      }
+    }
+    return { index, title, start, pause, speech }
+  })
+}
+
+module.exports = { MAX_SPEECH_STARTS, recheckHeadings, validateSpeechChapters }

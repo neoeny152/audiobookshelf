@@ -13,6 +13,8 @@ const chapterSnapRunner = require('../utils/chapterSnapRunner')
 const chapterLocate = require('../utils/chapterLocate')
 const chapterbotClient = require('../utils/chapterbotClient')
 const chapterbotSpeech = require('../utils/chapterbotSpeech')
+const chapterSpeechCheck = require('../utils/chapterSpeechCheck')
+const chapterPlan = require('../utils/autoPipeline/chapterPlan')
 const readAlong = require('../utils/readAlong')
 const { reqSupportsWebp, clampPositiveInt } = require('../utils/index')
 const { ScanResult, AudioMimeType } = require('../utils/constants')
@@ -996,6 +998,89 @@ class LibraryItemController {
    * @param {LibraryItemControllerRequest} req
    * @param {Response} res
    */
+  /**
+   * POST: /api/items/:id/chapters/speech (fork, feature chapterSpeechCheck)
+   * { chapters: [{ index, title, start, pause? }] } (at most chapterSpeechCheck.MAX_SPEECH_STARTS)
+   * -> { chapters: [{ index, speech, confidence? }], unchecked: [index], warnings }
+   *
+   * The speech check of starts that are already snapped: no silence analysis again (POST .../chapters/snap with
+   * indexes snaps those chapters again before it listens), no wide heading search, the clips of the request in one
+   * sidecar call, then the second listen at starts where no heading was heard. Saves nothing.
+   */
+  async speechCheckChapters(req, res) {
+    if (!req.user.canUpdate) {
+      Logger.error(`[LibraryItemController] User "${req.user.username}" attempted a chapter speech check with invalid permissions`)
+      return res.sendStatus(403)
+    }
+    const libraryItem = req.libraryItem
+    if (libraryItem.isMissing || !libraryItem.isBook || !libraryItem.media.hasAudioTracks) return res.status(400).json({ error: 'Item is not a book with audio tracks' })
+    if (!chapterbotClient.isConfigured()) return res.status(400).json({ error: 'The speech check is not configured on this server' })
+    const media = libraryItem.media
+    const timeline = chapterSnap.buildTimeline(media.includedAudioFiles)
+    const T = chapterSnap.computeDuration(timeline, media.duration)
+    let chapters
+    try {
+      chapters = chapterSpeechCheck.validateSpeechChapters(req.body?.chapters, T, { max: chapterSpeechCheck.MAX_SPEECH_STARTS })
+    } catch (error) {
+      return res.status(400).json({ error: error.message })
+    }
+    const ac = new AbortController()
+    res.on('close', () => {
+      if (!res.writableEnded) ac.abort()
+    })
+    const titles = []
+    for (const c of chapters) titles[c.index] = c.title
+    const warnings = []
+    const speech = {}
+    try {
+      const verifier = chapterbotSpeech.createVerifier({ titles, maxStarts: chapterSpeechCheck.MAX_SPEECH_STARTS, batchSize: chapterSpeechCheck.MAX_SPEECH_STARTS })
+      const proposals = chapters.filter((c) => c.index > 0 && c.start >= 1).map((c) => Object.freeze({ index: c.index, proposedStart: c.start, reason: 'speech' }))
+      const outcome = await verifier.verify({ proposals, timeline, signal: ac.signal })
+      if (ac.signal.aborted) return
+      warnings.push(...(outcome.warnings || []))
+      for (const v of outcome.verdicts || []) speech[String(v.index)] = { speech: v.speech, confidence: v.confidence ?? null }
+      // second listen where nothing was heard, while the request has time for it (the next request does not repeat it)
+      const files = chapterbotClient.mapFiles(timeline)
+      const rechecks = chapters.filter((c) => speech[String(c.index)]).map((c) => ({ index: c.index, proposedStart: c.start, pause: c.pause, speech: speech[String(c.index)].speech }))
+      if (rechecks.length && files.length) {
+        await chapterSpeechCheck.recheckHeadings({ chapters: rechecks, speech, titles, files, signal: ac.signal, timeoutMs: 25000 })
+      }
+      if (ac.signal.aborted) return
+      const checked = chapters.filter((c) => speech[String(c.index)]).map((c) => ({ index: c.index, speech: speech[String(c.index)].speech, ...(speech[String(c.index)].confidence ? { confidence: speech[String(c.index)].confidence } : {}) }))
+      const unchecked = proposals.filter((p) => !speech[String(p.index)]).map((p) => p.index)
+      res.json({ chapters: checked, unchecked, warnings })
+    } catch (error) {
+      if (ac.signal.aborted) return
+      Logger.error(`[LibraryItemController] Chapter speech check for "${libraryItem.id}" failed`, error)
+      return res.status(500).json({ error: 'Speech check failed' })
+    }
+  }
+
+  /**
+   * POST: /api/items/:id/chapters/retitle (fork, feature chapterSpeechCheck)
+   * { chapters: [{ index, title, start, speech? }] } (the whole list, in order) -> { offset, rows: [{index, from, to,
+   * confident, why}] }, offset null when the speech shows no title shift. See chapterPlan.retitleFromSpeech.
+   */
+  async retitleChapters(req, res) {
+    if (!req.user.canUpdate) return res.sendStatus(403)
+    const libraryItem = req.libraryItem
+    if (libraryItem.isMissing || !libraryItem.isBook) return res.status(400).json({ error: 'Item is not a book' })
+    const media = libraryItem.media
+    const T = chapterSnap.computeDuration(chapterSnap.buildTimeline(media.includedAudioFiles), media.duration)
+    let chapters
+    try {
+      chapters = chapterSpeechCheck.validateSpeechChapters(req.body?.chapters, T, { max: 5000, withSpeech: true })
+    } catch (error) {
+      return res.status(400).json({ error: error.message })
+    }
+    chapters.sort((a, b) => a.index - b.index)
+    const result = chapterPlan.retitleFromSpeech(
+      chapters.map((c) => ({ index: c.index, title: c.title, proposedStart: c.start, speech: c.speech })),
+      T
+    )
+    res.json(result || { offset: null, rows: [] })
+  }
+
   async snapMediaChapters(req, res) {
     if (!req.user.canUpdate) {
       Logger.error(`[LibraryItemController] User "${req.user.username}" attempted to snap chapters with invalid permissions`)
@@ -1037,11 +1122,7 @@ class LibraryItemController {
       const titles = chapters.map((chapter, i) => chapterSnap.resolveTitle(chapter.title, media.chapters, i))
       const plain = chapterbotSpeech.createVerifier({ titles, skipReasons: chapterSnap.SKIP_REASONS })
       // options.locate (default on): headings not heard at their start are searched for in a wider transcript
-      verifiers.push(
-        options.locate
-          ? chapterLocate.createLocator({ titles, skipReasons: chapterSnap.SKIP_REASONS, leadSec: options.leadSec, cacheKey: `${libraryItem.id}:${T.toFixed(3)}`, fallback: plain })
-          : plain
-      )
+      verifiers.push(options.locate ? chapterLocate.createLocator({ titles, skipReasons: chapterSnap.SKIP_REASONS, leadSec: options.leadSec, cacheKey: `${libraryItem.id}:${T.toFixed(3)}`, fallback: plain }) : plain)
     }
 
     try {

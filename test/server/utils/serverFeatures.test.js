@@ -49,10 +49,10 @@ describe('serverFeatures', () => {
 
   it('lists chapterbotEpubCurrent with chapterbotEpub and autoPipeline only behind its gate', () => {
     expect(availableOptionalFeatures([])).to.deep.equal([])
-    expect(availableOptionalFeatures(['chapterbotVerify'])).to.deep.equal(['chapterbotVerify'])
-    expect(availableOptionalFeatures(['chapterbotVerify', 'chapterbotEpub'])).to.deep.equal(['chapterbotVerify', 'chapterbotEpub', 'chapterbotEpubCurrent', 'transcriptsGenerate'])
+    expect(availableOptionalFeatures(['chapterbotVerify'])).to.deep.equal(['chapterbotVerify', 'chapterSpeechCheck'])
+    expect(availableOptionalFeatures(['chapterbotVerify', 'chapterbotEpub'])).to.deep.equal(['chapterbotVerify', 'chapterbotEpub', 'chapterSpeechCheck', 'chapterbotEpubCurrent', 'transcriptsGenerate'])
     expect(availableOptionalFeatures([], { autoPipeline: true })).to.deep.equal(['autoPipeline'])
-    expect(buildStatusPayload(fakeDatabase(true), availableOptionalFeatures(['chapterbotVerify', 'chapterbotEpub'], { autoPipeline: true })).serverFeatures).to.deep.equal(['batchEpisodes', 'libraryDownloadPost', 'readAlong', 'mp3SeekIndex', 'duplicateItems', 'transcripts', 'chapterbotVerify', 'chapterbotEpub', 'chapterbotEpubCurrent', 'transcriptsGenerate', 'autoPipeline'])
+    expect(buildStatusPayload(fakeDatabase(true), availableOptionalFeatures(['chapterbotVerify', 'chapterbotEpub'], { autoPipeline: true })).serverFeatures).to.deep.equal(['batchEpisodes', 'libraryDownloadPost', 'readAlong', 'mp3SeekIndex', 'duplicateItems', 'transcripts', 'chapterbotVerify', 'chapterSpeechCheck', 'chapterbotEpub', 'chapterbotEpubCurrent', 'transcriptsGenerate', 'autoPipeline'])
     expect(buildStatusPayload(fakeDatabase(true), availableOptionalFeatures([], { autoPipeline: false })).serverFeatures).to.not.include('autoPipeline')
   })
 
@@ -66,6 +66,7 @@ describe('serverFeatures', () => {
       mp3SeekIndex: ['get /tools/item/:id/seek-index', 'post /tools/item/:id/repair-seek-index', 'delete /tools/item/:id/repair-seek-index', 'post /tools/item/:id/seek-index/backups/:backupId/restore', 'delete /tools/item/:id/seek-index/backups/:backupId'],
       duplicateItems: ['get /libraries/:id/duplicates', 'post /libraries/:id/duplicates/check', 'patch /libraries/:id/duplicates/:groupId'],
       chapterbotVerify: ['post /items/:id/chapters/snap'],
+      chapterSpeechCheck: ['post /items/:id/chapters/speech', 'post /items/:id/chapters/retitle'],
       chapterbotEpub: ['post /items/:id/epub', 'get /items/:id/epub/:jobId', 'delete /items/:id/epub/:jobId'],
       chapterbotEpubCurrent: ['get /items/:id/epub'],
       transcripts: ['get /items/:id/transcripts', 'get /items/:id/transcripts/:transcriptId', 'post /items/:id/transcripts/refresh-feed', 'delete /items/:id/transcripts/generated'],
