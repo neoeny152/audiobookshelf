@@ -68,7 +68,18 @@ function cachedAnchors(cacheKey, now) {
 function timedTokens(words) {
   const out = []
   words.forEach(([start, end, text], word) => {
-    for (const tok of speech.tokens(text)) out.push({ tok, start, end, word, numberWord: /^[a-z]/i.test(String(text).trim().replace(/^[^a-z0-9]+/i, '')) })
+    for (const tok of speech.tokens(text))
+      out.push({
+        tok,
+        start,
+        end,
+        word,
+        numberWord: /^[a-z]/i.test(
+          String(text)
+            .trim()
+            .replace(/^[^a-z0-9]+/i, '')
+        )
+      })
   })
   // "twenty" "one" spoken as two words
   const merged = []
@@ -147,6 +158,22 @@ function clipsAround(words, start) {
       .map((w) => w[2].trim())
       .join(' ')
   return { before: pick(start - BEFORE_SEC, start + WORD_END_SLACK), after: pick(start + WORD_END_SLACK, start + AFTER_SEC) }
+}
+
+/**
+ * Heard chapter number minus the title's ("Chapter 3" / "3" / "Chapter Three: Rain" heard as "Chapter 1" -> -2), or
+ * null when either has no chapter number or they agree.
+ *
+ * @param {string} title
+ * @param {string|null} heard - speech.heard
+ * @returns {number|null}
+ */
+function headingShift(title, heard) {
+  const h = /^Chapter (\d+)$/.exec(heard || '')
+  const t = /^\s*(?:chapter\s+)?0*(\d+)\b/i.exec(String(title || '')) || /^Chapter (\d+)$/.exec(speech.heardHeading(String(title || '')) || '')
+  if (!h || !t) return null
+  const d = Number(h[1]) - Number(t[1])
+  return d === 0 ? null : d
 }
 
 const referenceOf = (p) => (Number.isFinite(p.referenceStart) ? p.referenceStart : p.originalStart)
@@ -237,6 +264,7 @@ function createLocator({ titles, skipReasons = new Set(), leadSec = 0.25, cacheK
       const unconfirmed = []
       let notChecked = 0
       let located = 0
+      let lastShift = null
       for (let k = 0; k < checked.length; k++) {
         const p = checked[k]
         if (signal?.aborted) break
@@ -256,6 +284,7 @@ function createLocator({ titles, skipReasons = new Set(), leadSec = 0.25, cacheK
 
         const words = []
         let hit = null
+        let settled = false
         try {
           mergeWords(words, await transcribe(firstFrom, firstTo))
           if (search) {
@@ -265,13 +294,25 @@ function createLocator({ titles, skipReasons = new Set(), leadSec = 0.25, cacheK
               return hits[0] || null
             }
             hit = pick(words, firstFrom, firstTo)
+            // the first window already shows a heading right at the proposed start (a bare "12." for "Chapter 12", a
+            // composite heading, or another chapter's): the start is a chapter start, wider windows find nothing better
+            // (they cost a 2 and a 6 minute transcription per chapter)
+            const atStart = hit ? null : clipsAround(words, p.proposedStart)
+            const plainAtStart = atStart ? speech.assessSpeech(title, atStart.before, atStart.after) : null
+            // another chapter's heading settles it only when the one before was off by the same number (the titles are
+            // shifted, see chapterPlan.retitleFromSpeech; a drifting list does not land on chapter starts like that)
+            const shift = plainAtStart && !plainAtStart.late && !plainAtStart.early ? headingShift(title, plainAtStart.heard) : null
+            settled = !!plainAtStart && !plainAtStart.late && !plainAtStart.early && (plainAtStart.heading || (shift !== null && shift === lastShift))
+            lastShift = shift
             for (const w of LADDER) {
-              if (hit) break
+              if (hit || settled) break
               const from = center - w
               const to = center + w
               if (deadlineAt - now() < cost(to - from)) {
-                // out of time for the wider search: leave this chapter for the next batch rather than call it not heard
-                hit = undefined
+                // out of time for the wider search: leave this chapter for the next batch rather than call it not heard,
+                // unless it is the first of this request (a fresh budget does not fit the search either: the next batch
+                // would stall on it, so it gets the verdict of the windows it has)
+                if (verdicts.length) hit = undefined
                 break
               }
               mergeWords(words, await transcribe(from, to))
@@ -321,7 +362,8 @@ function createLocator({ titles, skipReasons = new Set(), leadSec = 0.25, cacheK
         verdict.speech = sp
         if (sp.late || sp.early) verdict.confidence = 'low'
         verdicts.push(verdict)
-        if (!hit) unconfirmed.push({ p, verdict })
+        // a start settled by the first window is not moved to a prediction from its neighbours
+        if (!hit && !settled) unconfirmed.push({ p, verdict })
       }
 
       // chapters not heard: where the headings found around them say they should be

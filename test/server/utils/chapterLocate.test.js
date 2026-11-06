@@ -86,7 +86,16 @@ describe('chapterLocate', () => {
         [3, 3.4, 'Chapter']
       ]
       expect(startBefore(words, { start: 3, word: 1 }, 0.25)).to.equal(2.75)
-      expect(startBefore([[0, 2.9, 'end'], [3, 3.4, 'Chapter']], { start: 3, word: 1 }, 0.25)).to.be.closeTo(2.95, 1e-9)
+      expect(
+        startBefore(
+          [
+            [0, 2.9, 'end'],
+            [3, 3.4, 'Chapter']
+          ],
+          { start: 3, word: 1 },
+          0.25
+        )
+      ).to.be.closeTo(2.95, 1e-9)
     })
   })
 
@@ -94,9 +103,23 @@ describe('chapterLocate', () => {
     const proposals = (list) => Object.freeze(list.map(([index, start]) => Object.freeze({ index, originalStart: start, proposedStart: start, reason: 'nearest-longest-pause', confidence: 'high', pause: null })))
 
     it('leaves a start where the heading is heard and moves one whose heading is further away', async () => {
-      const client = fakeClient(bookWords([{ n: 1, at: 1000 }, { n: 2, at: 2045 }, { n: 3, at: 3000 }]))
+      const client = fakeClient(
+        bookWords([
+          { n: 1, at: 1000 },
+          { n: 2, at: 2045 },
+          { n: 3, at: 3000 }
+        ])
+      )
       const locator = createLocator({ titles, client, cacheKey: 'li-1' })
-      const { verdicts, warnings } = await locator.verify({ proposals: proposals([[1, 999.5], [2, 2000], [3, 2999.6]]), timeline, signal: null })
+      const { verdicts, warnings } = await locator.verify({
+        proposals: proposals([
+          [1, 999.5],
+          [2, 2000],
+          [3, 2999.6]
+        ]),
+        timeline,
+        signal: null
+      })
       expect(warnings).to.deep.equal([])
       expect(verdicts.map((v) => v.index)).to.deep.equal([1, 2, 3])
       // heard where proposed: the runner gets the heading (and leaves a start that is already on its pause)
@@ -111,16 +134,34 @@ describe('chapterLocate', () => {
     })
 
     it('predicts the next chapters with the offset of the last heading found', async () => {
-      const client = fakeClient(bookWords([{ n: 1, at: 1100 }, { n: 2, at: 2100 }, { n: 3, at: 3100 }]))
+      const client = fakeClient(
+        bookWords([
+          { n: 1, at: 1100 },
+          { n: 2, at: 2100 },
+          { n: 3, at: 3100 }
+        ])
+      )
       const locator = createLocator({ titles, client, cacheKey: 'li-2' })
-      const { verdicts } = await locator.verify({ proposals: proposals([[1, 1000], [2, 2000], [3, 3000]]), timeline, signal: null })
+      const { verdicts } = await locator.verify({
+        proposals: proposals([
+          [1, 1000],
+          [2, 2000],
+          [3, 3000]
+        ]),
+        timeline,
+        signal: null
+      })
       expect(verdicts.map((v) => v.start)).to.deep.equal([1099.75, 2099.75, 3099.75])
       // chapter 1 needed the 180 s rung; chapters 2 and 3 were in the first window around the predicted start
       expect(client.transcribe.callCount).to.equal(3 + 1 + 1)
     })
 
     it('keeps the anchors for the next batch of the same book', async () => {
-      const words = bookWords([{ n: 1, at: 1100 }, { n: 2, at: 2100 }, { n: 3, at: 3100 }])
+      const words = bookWords([
+        { n: 1, at: 1100 },
+        { n: 2, at: 2100 },
+        { n: 3, at: 3100 }
+      ])
       await createLocator({ titles, client: fakeClient(words), cacheKey: 'li-3' }).verify({ proposals: proposals([[1, 1000]]), timeline, signal: null })
       const client = fakeClient(words)
       const { verdicts } = await createLocator({ titles, client, cacheKey: 'li-3' }).verify({ proposals: proposals([[3, 3000]]), timeline, signal: null })
@@ -130,20 +171,35 @@ describe('chapterLocate', () => {
 
     it('predicts a chapter not heard from the headings found around it', async () => {
       // chapter 2 is not read out; chapters 1 and 3 are found 100 s after their reference starts
-      const client = fakeClient(bookWords([{ n: 1, at: 1100 }, { n: 3, at: 3100 }]))
-      const { verdicts } = await createLocator({ titles, client, cacheKey: 'li-p' }).verify({ proposals: proposals([[1, 1000], [2, 2000], [3, 3000]]), timeline, signal: null })
+      const client = fakeClient(
+        bookWords([
+          { n: 1, at: 1100 },
+          { n: 3, at: 3100 }
+        ])
+      )
+      const { verdicts } = await createLocator({ titles, client, cacheKey: 'li-p' }).verify({
+        proposals: proposals([
+          [1, 1000],
+          [2, 2000],
+          [3, 3000]
+        ]),
+        timeline,
+        signal: null
+      })
       expect(verdicts[1]).to.include({ index: 2, start: 2099.75, headingAt: 2099.75, predicted: true })
       expect(verdicts[1].speech).to.include({ heading: false, predicted: true })
       expect(verdicts[0]).to.not.have.property('predicted')
     })
 
     it('keys anchors on the caller reference starts when the snap re-anchored them', async () => {
-      const client = fakeClient(bookWords([{ n: 1, at: 1100 }, { n: 2, at: 2100 }]))
+      const client = fakeClient(
+        bookWords([
+          { n: 1, at: 1100 },
+          { n: 2, at: 2100 }
+        ])
+      )
       // re-anchored starts (originalStart) are off by a growing amount; the reference starts carry a steady +100 s
-      const list = Object.freeze([
-        Object.freeze({ index: 1, originalStart: 1010, referenceStart: 1000, proposedStart: 1010, reason: 'nearest-longest-pause', confidence: 'high', pause: null }),
-        Object.freeze({ index: 2, originalStart: 2050, referenceStart: 2000, proposedStart: 2050, reason: 'nearest-longest-pause', confidence: 'high', pause: null })
-      ])
+      const list = Object.freeze([Object.freeze({ index: 1, originalStart: 1010, referenceStart: 1000, proposedStart: 1010, reason: 'nearest-longest-pause', confidence: 'high', pause: null }), Object.freeze({ index: 2, originalStart: 2050, referenceStart: 2000, proposedStart: 2050, reason: 'nearest-longest-pause', confidence: 'high', pause: null })])
       const { verdicts } = await createLocator({ titles, client, cacheKey: 'li-k' }).verify({ proposals: list, timeline, signal: null })
       expect(verdicts.map((v) => v.start)).to.deep.equal([1099.75, 2099.75])
       // chapter 2 was in the first window around 2000 + 100
@@ -159,15 +215,79 @@ describe('chapterLocate', () => {
 
     it('leaves chapters it has no time for unchecked, for the next batch', async () => {
       let t = 0
-      const client = fakeClient(bookWords([{ n: 1, at: 1000 }, { n: 2, at: 2000 }]))
+      const client = fakeClient(
+        bookWords([
+          { n: 1, at: 1000 },
+          { n: 2, at: 2000 }
+        ])
+      )
       client.transcribe = sinon.spy(async (args) => {
         t += 28000
-        return fakeClient(bookWords([{ n: 1, at: 1000 }, { n: 2, at: 2000 }])).transcribe(args)
+        return fakeClient(
+          bookWords([
+            { n: 1, at: 1000 },
+            { n: 2, at: 2000 }
+          ])
+        ).transcribe(args)
       })
       const locator = createLocator({ titles, client, now: () => t, deadlineMs: 30000 })
-      const { verdicts, warnings } = await locator.verify({ proposals: proposals([[1, 999.5], [2, 1999.5], [3, 2999.5]]), timeline, signal: null })
+      const { verdicts, warnings } = await locator.verify({
+        proposals: proposals([
+          [1, 999.5],
+          [2, 1999.5],
+          [3, 2999.5]
+        ]),
+        timeline,
+        signal: null
+      })
       expect(verdicts.map((v) => v.index)).to.deep.equal([1])
       expect(warnings[0]).to.match(/time limit reached: 2 chapters not checked/)
+    })
+
+    it('a first chapter whose wider search does not fit a fresh budget gets the verdict it has instead of stalling', async () => {
+      let t = 0
+      const client = fakeClient(bookWords([]))
+      client.transcribe = sinon.spy(async (args) => {
+        t += 20000
+        return fakeClient(bookWords([])).transcribe(args)
+      })
+      const locator = createLocator({ titles, client, now: () => t, deadlineMs: 30000 })
+      const { verdicts } = await locator.verify({
+        proposals: proposals([
+          [1, 999.5],
+          [2, 1999.5]
+        ]),
+        timeline,
+        signal: null
+      })
+      // chapter 1 is not heard in its first window and there is no time for the wider one: checked anyway
+      expect(verdicts.map((v) => v.index)).to.deep.equal([1])
+      expect(verdicts[0].speech.heading).to.equal(false)
+    })
+
+    it('does not widen the search when the first window hears a heading right at the start', async () => {
+      // Peck & Peck: the narrator reads only the number, and the titles are two ahead ("Chapter 3" hears "One.")
+      const words = []
+      for (let t = 0; t < 4000; t += 1) if (![1000, 2000, 3000].some((at) => t >= at - 1 && t < at + 2)) words.push([t, t + 0.6, 'filler'])
+      words.push([1000, 1000.5, 'One.'], [2000, 2000.5, 'Two.'], [3000, 3000.5, 'Three.'])
+      words.sort((a, b) => a[0] - b[0])
+      const client = fakeClient(words)
+      const shifted = ['Opening', 'Chapter 3', 'Chapter 4', 'Chapter 5']
+      const locator = createLocator({ titles: shifted, client, now: () => 0, deadlineMs: 600000 })
+      const { verdicts } = await locator.verify({
+        proposals: proposals([
+          [1, 999.5],
+          [2, 1999.5],
+          [3, 2999.5]
+        ]),
+        timeline,
+        signal: null
+      })
+      expect(verdicts.map((v) => v.speech.heard)).to.deep.equal(['Chapter 1', 'Chapter 2', 'Chapter 3'])
+      // the first chapter widens once (one shift is no pattern yet), the next two stop at their first window
+      expect(client.transcribe.callCount).to.equal(3 + 2)
+      // and none of them is moved to a prediction
+      expect(verdicts.every((v) => !v.predicted)).to.equal(true)
     })
 
     it('falls back to the plain speech check on a sidecar without /v1/transcribe', async () => {
@@ -180,7 +300,14 @@ describe('chapterLocate', () => {
 
     it('reports a busy sidecar', async () => {
       const error = Object.assign(new Error('busy'), { code: 'http_error', status: 503 })
-      const { verdicts, warnings } = await createLocator({ titles, client: fakeClient([], { transcribeError: error }) }).verify({ proposals: proposals([[1, 1000], [2, 2000]]), timeline, signal: null })
+      const { verdicts, warnings } = await createLocator({ titles, client: fakeClient([], { transcribeError: error }) }).verify({
+        proposals: proposals([
+          [1, 1000],
+          [2, 2000]
+        ]),
+        timeline,
+        signal: null
+      })
       expect(verdicts).to.deep.equal([])
       expect(warnings).to.deep.equal(['Speech check skipped: chapterbot is busy, 2 chapters not checked, try again later'])
     })
@@ -203,7 +330,13 @@ describe('chapterLocate', () => {
     const chapters = [0, 1000, 2000, 3000].map((start, id) => ({ id, title: titles[id], start }))
 
     it('moves a located start onto the pause before its heading', async () => {
-      const client = fakeClient(bookWords([{ n: 1, at: 1040.05 }, { n: 2, at: 2040.05 }, { n: 3, at: 3040.05 }]))
+      const client = fakeClient(
+        bookWords([
+          { n: 1, at: 1040.05 },
+          { n: 2, at: 2040.05 },
+          { n: 3, at: 3040.05 }
+        ])
+      )
       const result = await chapterSnapRunner.runSnap({
         libraryItemId: 'li-r',
         timeline,
@@ -225,7 +358,13 @@ describe('chapterLocate', () => {
 
     it('puts a heading timed inside the silence before it (Whisper early) at the end of that silence', async () => {
       // the heading words come 0.8 s before the pauses end (1038.5-1040 etc.)
-      const client = fakeClient(bookWords([{ n: 1, at: 1039.2 }, { n: 2, at: 2039.2 }, { n: 3, at: 3039.2 }]))
+      const client = fakeClient(
+        bookWords([
+          { n: 1, at: 1039.2 },
+          { n: 2, at: 2039.2 },
+          { n: 3, at: 3039.2 }
+        ])
+      )
       const result = await chapterSnapRunner.runSnap({
         libraryItemId: 'li-h',
         timeline,
@@ -240,7 +379,12 @@ describe('chapterLocate', () => {
 
     it('puts a predicted start on the longest pause near the prediction, and leaves it without one', async () => {
       // chapter 2 is not read out: its pause (1.5 s) sits 40 s after the given start like the others
-      const client = fakeClient(bookWords([{ n: 1, at: 1040.05 }, { n: 3, at: 3040.05 }]))
+      const client = fakeClient(
+        bookWords([
+          { n: 1, at: 1040.05 },
+          { n: 3, at: 3040.05 }
+        ])
+      )
       const result = await chapterSnapRunner.runSnap({
         libraryItemId: 'li-pr',
         timeline,
@@ -267,7 +411,13 @@ describe('chapterLocate', () => {
 
     it('does not move a located start past a neighbour', async () => {
       // chapter 2's heading is heard before chapter 1's located start
-      const client = fakeClient(bookWords([{ n: 1, at: 1040.05 }, { n: 2, at: 1030 }, { n: 3, at: 3040.05 }]))
+      const client = fakeClient(
+        bookWords([
+          { n: 1, at: 1040.05 },
+          { n: 2, at: 1030 },
+          { n: 3, at: 3040.05 }
+        ])
+      )
       const result = await chapterSnapRunner.runSnap({
         libraryItemId: 'li-o',
         timeline,

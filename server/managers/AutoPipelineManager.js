@@ -1374,7 +1374,8 @@ class AutoPipelineManager extends EventEmitter {
         client: this.speechClient,
         now: this.now,
         deadlineMs: this.timing.speechChunkDeadlineMs,
-        maxStarts: SPEECH_CHUNK
+        maxStarts: SPEECH_CHUNK,
+        batchSize: SPEECH_CHUNK
       })
       const proposals = chunk.map((c) => Object.freeze({ index: c.index, originalStart: c.originalStart, proposedStart: c.proposedStart, reason: c.reason, confidence: c.confidence, pause: c.pause }))
       const outcome = (await verifier.verify({ proposals, timeline, signal: null })) || {}
@@ -1421,9 +1422,9 @@ class AutoPipelineManager extends EventEmitter {
     let confirmed = 0
     let failed = false
     let rechecked = 0
-    // small batches, like the speech check (chapterbotSpeech.BATCH_SIZE)
-    for (let k = 0; k < targets.length; k += chapterbotSpeech.BATCH_SIZE) {
-      const chunk = targets.slice(k, k + chapterbotSpeech.BATCH_SIZE)
+    // whole chunks per request, like the speech check (a sidecar with WORKERS > 1 runs their clips in parallel)
+    for (let k = 0; k < targets.length; k += SPEECH_CHUNK) {
+      const chunk = targets.slice(k, k + SPEECH_CHUNK)
       let results
       try {
         ;({ results } = await this.speechClient.verify({ files, starts: chunk.map((t) => t.at), beforeSec: 1, afterSec: chapterPlan.RECHECK_CLIP_SEC, signal: null, timeoutMs: this.timing.speechChunkDeadlineMs }))

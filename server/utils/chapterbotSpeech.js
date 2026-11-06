@@ -593,9 +593,11 @@ function textAfterAnchor(context, before) {
  * @param {number} [params.maxStarts] - starts checked per verify(); defaults to the HTTP limit (MAX_VERIFY_STARTS).
  *   The auto pipeline checks a book in chunks of this size with a longer deadline, so the sidecar sees the same request
  *   sizes as from the HTTP route.
+ * @param {number} [params.batchSize] - starts per sidecar request (BATCH_SIZE); the pipeline sends a whole chunk, so a
+ *   sidecar with WORKERS > 1 transcribes more clips at once
  * @returns {{verify: Function}}
  */
-function createVerifier({ titles, skipReasons = new Set(), client = chapterbotClient, now = Date.now, deadlineMs = VERIFY_DEADLINE_MS, maxStarts = MAX_VERIFY_STARTS }) {
+function createVerifier({ titles, skipReasons = new Set(), client = chapterbotClient, now = Date.now, deadlineMs = VERIFY_DEADLINE_MS, maxStarts = MAX_VERIFY_STARTS, batchSize = BATCH_SIZE }) {
   // the budget covers the snap that runs before verify(), so it starts now
   const deadlineAt = now() + deadlineMs
   return {
@@ -631,7 +633,7 @@ function createVerifier({ titles, skipReasons = new Set(), client = chapterbotCl
         // size each batch to the time left, so the request ends inside the budget
         const remaining = deadlineAt - now()
         const fit = Math.floor((remaining - EST_MS_PER_REQUEST) / EST_MS_PER_START)
-        const size = Math.min(BATCH_SIZE, checked.length - b, fit)
+        const size = Math.min(batchSize, checked.length - b, fit)
         if (size < 1) {
           notChecked = checked.length - b
           break
