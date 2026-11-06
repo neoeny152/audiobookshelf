@@ -550,21 +550,31 @@ class AutoPipelineManager extends EventEmitter {
   }
 
   /**
-   * Remove an item from the queue, or dismiss its result. A running EPUB job is not cancelled. Not while the worker is
-   * on the item: the running step would still change the book after the state is gone.
+   * Remove an item from the queue, or dismiss its result. A running EPUB job is not cancelled.
+   *
+   * While the worker is on the item this cancels the run: the state goes at once, the running sidecar request is
+   * aborted, and the step stops at its next safe point (between snap rounds, speech chunks and recheck batches, and
+   * before any write: applyProposal re-checks the state inside the library lock), so nothing is written after the
+   * cancel and the chapters stay as they are. Chapters an earlier step already applied keep their backup ("Undo
+   * chapters"). Not during an MP3 repair, which cannot stop halfway through a file.
    *
    * @param {string} libraryItemId
    * @returns {Promise<boolean>} false when the item has no state
-   * @throws {PipelineError} 409 while the item is being processed
+   * @throws {PipelineError} 409 while an MP3 repair runs
    */
   async dismiss(libraryItemId) {
     this.assertEnabled()
     const state = this.states.get(libraryItemId)
     if (!state) return false
-    if (this.current === libraryItemId) throw new PipelineError(409, 'The item is being processed right now')
+    const running = this.current === libraryItemId
+    if (running && state.step === 'repairing') throw new PipelineError(409, 'An MP3 repair is running for this item; it cannot be stopped halfway, cancel when it is done')
     this.states.delete(libraryItemId)
+    if (running) {
+      state.cancelled = true
+      this.runAbort?.abort()
+    }
     await this.store.removeItem(libraryItemId)
-    this.log(state, 'dismissed', state.status)
+    this.log(state, running ? 'cancelled' : 'dismissed', state.status)
     SocketAuthority.emitter('pipeline_item_updated', { libraryItemId, libraryId: state.libraryId, status: 'dismissed' }, (user) => !!user.canUpdate && typeof user.checkCanAccessLibrary === 'function' && user.checkCanAccessLibrary(state.libraryId))
     return true
   }
@@ -861,6 +871,8 @@ class AutoPipelineManager extends EventEmitter {
     const id = state.libraryItemId
     if (state.trigger === 'sweep' && (await this.deferToQuietHours(state))) return
     this.current = id
+    // aborted by a cancel (dismiss while the worker is on the item): sidecar requests and the snap stop early
+    this.runAbort = new AbortController()
     const step = state.step || 'waiting'
     state.status = step === 'epub' ? 'epub' : step
     state.reason = null
@@ -918,7 +930,20 @@ class AutoPipelineManager extends EventEmitter {
         TaskManager.taskFinished(task)
       }
       this.current = null
+      this.runAbort = null
+      // cancelled: a file the step wrote before it reached a safe point goes too (the backups stay)
+      if (state.cancelled) await this.store.removeItem(id).catch(() => {})
     }
+  }
+
+  /**
+   * Safe point of a running step: stop when the run was cancelled (dismissed while running).
+   *
+   * @param {Object} state
+   * @throws {StepSuperseded}
+   */
+  throwIfCancelled(state) {
+    if (state.cancelled || this.states.get(state.libraryItemId) !== state) throw new StepSuperseded('cancelled')
   }
 
   //
@@ -1310,7 +1335,7 @@ class AutoPipelineManager extends EventEmitter {
    *
    * @returns {Promise<Object>} merged snap response
    */
-  async runSnapRounds({ libraryItemId, timeline, T, chapters, itemChapters }) {
+  async runSnapRounds({ libraryItemId, timeline, T, chapters, itemChapters, check = () => {}, signal = null }) {
     let input = chapterSnap.validateChapters(
       chapters.map((c, i) => ({ id: i, title: c.title, start: c.start })),
       T
@@ -1318,6 +1343,7 @@ class AutoPipelineManager extends EventEmitter {
     let indexes = null
     let merged = null
     for (let round = 1; round <= MAX_SNAP_ROUNDS; round++) {
+      check()
       const response = await this.snapRunner.runSnap({
         libraryItemId,
         timeline,
@@ -1328,6 +1354,7 @@ class AutoPipelineManager extends EventEmitter {
         options: { ...chapterSnap.DEFAULT_OPTIONS },
         deadlineMs: this.timing.snapDeadlineMs,
         ...(this.detect ? { detect: this.detect } : {}),
+        signal,
         verifiers: []
       })
       if (!merged) merged = response
@@ -1359,7 +1386,7 @@ class AutoPipelineManager extends EventEmitter {
    *
    * @returns {Promise<{busy: boolean, unchecked: number[], warnings: string[], progress: boolean}>}
    */
-  async runSpeechCheck({ snap, timeline, speech, onChunk }) {
+  async runSpeechCheck({ snap, timeline, speech, onChunk, check = () => {}, signal = null }) {
     const wanted = snap.chapters.filter((c) => c.index > 0 && c.proposedStart >= 1 && !chapterSnap.SKIP_REASONS.has(c.reason) && !(String(c.index) in speech))
     const titles = snap.chapters.map((c) => c.title)
     const warnings = []
@@ -1367,6 +1394,7 @@ class AutoPipelineManager extends EventEmitter {
     let progress = false
     let pending = wanted
     while (pending.length) {
+      check()
       const chunk = pending.slice(0, SPEECH_CHUNK)
       const verifier = chapterbotSpeech.createVerifier({
         titles,
@@ -1378,7 +1406,8 @@ class AutoPipelineManager extends EventEmitter {
         batchSize: SPEECH_CHUNK
       })
       const proposals = chunk.map((c) => Object.freeze({ index: c.index, originalStart: c.originalStart, proposedStart: c.proposedStart, reason: c.reason, confidence: c.confidence, pause: c.pause }))
-      const outcome = (await verifier.verify({ proposals, timeline, signal: null })) || {}
+      const outcome = (await verifier.verify({ proposals, timeline, signal })) || {}
+      check()
       const verdicts = Array.isArray(outcome) ? outcome : outcome.verdicts || []
       const chunkWarnings = Array.isArray(outcome.warnings) ? outcome.warnings : []
       warnings.push(...chunkWarnings)
@@ -1408,7 +1437,7 @@ class AutoPipelineManager extends EventEmitter {
    * @returns {Promise<{rechecked: number, confirmed: number, failed: boolean}>} failed: chapterbot did not answer a
    *   batch (busy or failing); the verdicts of the batches before it are kept, the rest is listened to again later
    */
-  async runHeadingRecheck({ snap, timeline, speech, T }) {
+  async runHeadingRecheck({ snap, timeline, speech, T, check = () => {}, signal = null }) {
     const pre = chapterPlan.applyRetitle(this.mergeSpeech(snap, speech), T)
     const targets = chapterPlan.recheckTargets(pre.snap)
     if (!targets.length) return { rechecked: 0, confirmed: 0, failed: false }
@@ -1424,11 +1453,13 @@ class AutoPipelineManager extends EventEmitter {
     let rechecked = 0
     // whole chunks per request, like the speech check (a sidecar with WORKERS > 1 runs their clips in parallel)
     for (let k = 0; k < targets.length; k += SPEECH_CHUNK) {
+      check()
       const chunk = targets.slice(k, k + SPEECH_CHUNK)
       let results
       try {
-        ;({ results } = await this.speechClient.verify({ files, starts: chunk.map((t) => t.at), beforeSec: 1, afterSec: chapterPlan.RECHECK_CLIP_SEC, signal: null, timeoutMs: this.timing.speechChunkDeadlineMs }))
+        ;({ results } = await this.speechClient.verify({ files, starts: chunk.map((t) => t.at), beforeSec: 1, afterSec: chapterPlan.RECHECK_CLIP_SEC, signal, timeoutMs: this.timing.speechChunkDeadlineMs }))
       } catch (error) {
+        check()
         Logger.warn(`[AutoPipeline] Heading recheck stopped: ${error.message}`)
         failed = true
         break
@@ -1475,6 +1506,8 @@ class AutoPipelineManager extends EventEmitter {
     const media = libraryItem.media
     const timeline = chapterSnap.buildTimeline(media.includedAudioFiles)
     const T = chapterSnap.computeDuration(timeline, media.duration)
+    /** safe point: a cancel stops the step here (nothing is written after it) */
+    const check = () => this.throwIfCancelled(state)
     const current = plainChapters(media.chapters)
     const scannerChapters = plainChapters(this.getScannerChapters(media.title, media.includedAudioFiles))
     const kind = chapterPlan.classifyChapters(current, scannerChapters, keep.appliedHash)
@@ -1551,7 +1584,7 @@ class AutoPipelineManager extends EventEmitter {
       }
       let snap
       try {
-        snap = await this.runSnapRounds({ libraryItemId: libraryItem.id, timeline, T, chapters: proposedInput, itemChapters: media.chapters })
+        snap = await this.runSnapRounds({ libraryItemId: libraryItem.id, timeline, T, chapters: proposedInput, itemChapters: media.chapters, check, signal: this.runAbort?.signal ?? null })
       } catch (error) {
         if (error.code === 'ALL_FAILED' || error instanceof chapterSnap.SnapInputError) {
           state.chapters = { ...keep, result: 'needs-review', reason: error.code === 'ALL_FAILED' ? 'silence-detection-failed' : 'invalid-chapters', current: kind, source }
@@ -1562,11 +1595,13 @@ class AutoPipelineManager extends EventEmitter {
       } finally {
         slot.release()
       }
+      check()
       analysis = { fingerprint, sourceHash, source, kind, extra, snap, speech: {}, speechTries: 0, createdAt: this.now() }
       await this.store.saveAnalysis(libraryItem.id, analysis)
     }
 
     const evaluateAndFinish = async (speechNote) => {
+      check()
       // placeholder titles offset against the spoken numbers: titles from the speech (confident ones only; the rest
       // are suggestions in the review)
       const { snap: merged, retitle, suggested } = chapterPlan.applyRetitle(this.mergeSpeech(analysis.snap, analysis.speech), T)
@@ -1598,6 +1633,7 @@ class AutoPipelineManager extends EventEmitter {
             }
           }
         }
+        check()
         await this.store.saveProposal(libraryItem.id, { libraryItemId: libraryItem.id, createdAt: this.now(), dryRun: !!state.dryRun, fingerprint, source, diffSec: source.diffSec ?? null, snap: merged, failing: evaluation.failing, blockers: evaluation.blockers, proposedChapters: forReview, currentChapters: applied ? partial : current, ...(retitled ? { retitled } : {}) })
         await this.store.removeAnalysis(libraryItem.id).catch(() => {})
         if (!partial) {
@@ -1662,13 +1698,18 @@ class AutoPipelineManager extends EventEmitter {
       snap: analysis.snap,
       timeline,
       speech: analysis.speech,
-      onChunk: () => this.store.saveAnalysis(libraryItem.id, analysis)
+      onChunk: () => {
+        check()
+        return this.store.saveAnalysis(libraryItem.id, analysis)
+      },
+      check,
+      signal: this.runAbort?.signal ?? null
     })
     // chapterbot answered: the failed tries before no longer count
     if (progress) analysis.speechTries = 0
     if (unchecked.length) return retryLater(`${unchecked.length} chapters not speech checked`, busy)
     if (!analysis.rechecked) {
-      const { rechecked, confirmed, failed } = await this.runHeadingRecheck({ snap: analysis.snap, timeline, speech: analysis.speech, T })
+      const { rechecked, confirmed, failed } = await this.runHeadingRecheck({ snap: analysis.snap, timeline, speech: analysis.speech, T, check, signal: this.runAbort?.signal ?? null })
       if (failed) return retryLater('the second listen did not finish', true)
       analysis.rechecked = true
       await this.store.saveAnalysis(libraryItem.id, analysis)

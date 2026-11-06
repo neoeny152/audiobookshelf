@@ -1250,10 +1250,11 @@ describe('AutoPipelineManager', () => {
       expect(await manager.dismiss(id)).to.equal(false)
     })
 
-    it('dismiss refuses while the worker is on the item', async () => {
+    it('dismiss refuses while an MP3 repair runs on the item', async () => {
       const id = await createItem()
       await addItems([id])
       manager.current = id
+      stateOf(id).step = 'repairing'
       try {
         await manager.dismiss(id)
         expect.fail('dismiss should throw')
@@ -1265,6 +1266,36 @@ describe('AutoPipelineManager', () => {
       }
       expect(manager.states.has(id)).to.equal(true)
       expect(await manager.dismiss(id)).to.equal(true)
+    })
+
+    it('dismiss while the worker is on the item cancels the run: the sidecar request is aborted, nothing is written', async () => {
+      const id = await createItem()
+      const before = (await getItem(id)).media.chapters.map((c) => [c.title, c.start])
+      await addItems([id])
+      // the first drain is the fingerprint check; then the speech check waits until the cancel aborts it
+      await manager.drain()
+      clock += 60 * 1000
+      let called
+      const inVerify = new Promise((resolve) => (called = resolve))
+      speechClient.verify = sinon.spy(
+        ({ signal }) =>
+          new Promise((resolve, reject) => {
+            called()
+            signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { code: 'aborted' })))
+          })
+      )
+      const running = manager.drain()
+      await inVerify
+      expect(manager.current).to.equal(id)
+      expect(await manager.dismiss(id)).to.equal(true)
+      await running
+      expect(manager.states.has(id)).to.equal(false)
+      expect(manager.current).to.equal(null)
+      expect((await getItem(id)).media.chapters.map((c) => [c.title, c.start])).to.deep.equal(before)
+      expect(fs.existsSync(Path.join(root, id, 'analysis.json'))).to.equal(false)
+      expect(fs.existsSync(Path.join(root, id, 'state.json'))).to.equal(false)
+      expect(await manager.listBackups(id)).to.deep.equal([])
+      expect(events('pipeline_item_updated').some((e) => e.libraryItemId === id && e.status === 'dismissed')).to.equal(true)
     })
 
     it('runLibrary queues unprocessed items, or all of them', async () => {
