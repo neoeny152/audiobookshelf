@@ -269,12 +269,30 @@ describe('chapterSnap', () => {
       expect(plan.chapterSegments[1]).to.deep.equal([0, 1])
     })
 
-    it('uses one whole-file segment for files of 900 s or less', () => {
-      const timeline = [track(0, 0, 900), track(1, 900, 901)]
-      const plan = chapterSnap.planSegments([0, 450, 1300], null, timeline, 1801, opts())
-      expect(plan.segments).to.have.length(2)
-      expect(plan.segments[0]).to.include({ trackIndex: 0, localStart: 0, localDur: 900, wholeFile: true, reachesFileEnd: true })
-      expect(plan.segments[1].wholeFile).to.equal(false)
+    it('uses one whole-file segment for a file of 900 s or less when that is cheap (at most 3x its windows)', () => {
+      const timeline = [track(0, 0, 150), track(1, 150, 901)]
+      const plan = chapterSnap.planSegments([0, 75, 600], null, timeline, 1051, opts())
+      expect(plan.segments[0]).to.include({ trackIndex: 0, localStart: 0, localDur: 150, wholeFile: true, reachesFileEnd: true })
+      expect(plan.segments.filter((s) => s.trackIndex === 1).every((s) => !s.wholeFile)).to.equal(true)
+
+      // a 900 s file with one chapter window is read in windows, not whole
+      const long = chapterSnap.planSegments([0, 450, 1300], null, [track(0, 0, 900), track(1, 900, 901)], 1801, opts())
+      expect(long.segments.some((s) => s.wholeFile)).to.equal(false)
+    })
+
+    it('a book of many ten-minute files with a chapter per file is read in windows (Hollywood, Ending: 52 files)', () => {
+      const timeline = Array.from({ length: 52 }, (_, i) => track(i, i * 602, 602))
+      const T = 52 * 602
+      const starts = timeline.map((t) => t.offset)
+      const plan = chapterSnap.planSegments(starts, null, timeline, T, opts())
+      expect(plan.segments.some((s) => s.wholeFile)).to.equal(false)
+      // about two windows per joint instead of the whole 31,300 s
+      expect(plan.plannedSec).to.be.below(52 * 120)
+      // every chapter at a joint is covered on both sides of it
+      for (let i = 1; i < 52; i++) {
+        const tracks = plan.chapterSegments[i].map((id) => plan.segments[id].trackIndex)
+        expect(tracks).to.include.members([i - 1, i])
+      }
     })
 
     it('keeps segments within [0, file.duration] and drops slivers', () => {
@@ -314,9 +332,10 @@ describe('chapterSnap', () => {
       expect(lowD.segments[0].detectMinSilenceSec).to.equal(0.05)
     })
 
-    it('rejects plans over the budget', () => {
+    it('plans over the budget are no error (the runner leaves what its deadline does not reach for the next round)', () => {
       const starts = Array.from({ length: 200 }, (_, i) => i * 200)
-      expect(() => chapterSnap.planSegments(starts, null, [track(0, 0, 50000)], 50000, opts({ windowSec: 60 }))).to.throw(SnapInputError, 'Too much audio')
+      const plan = chapterSnap.planSegments(starts, null, [track(0, 0, 50000)], 50000, opts({ windowSec: 60 }))
+      expect(plan.plannedSec).to.be.above(chapterSnap.BUDGET_SEC)
     })
   })
 

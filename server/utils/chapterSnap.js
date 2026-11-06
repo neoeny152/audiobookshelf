@@ -32,6 +32,8 @@ const PAD_AFTER = 1.0
 const MERGE_GAP = 2.0
 const MAX_SPAN = 600
 const WHOLE_FILE_SEC = 900
+/** ...and only when the whole file is at most this many times the audio of its windows */
+const WHOLE_FILE_MAX_RATIO = 3
 const BUDGET_SEC = 14400
 const LONG_PAUSE = 1.2
 const SHORT_PAUSE = 0.9
@@ -372,7 +374,11 @@ function planSegments(starts, indexes, timeline, T, options) {
   for (const trackIndex of [...piecesByTrack.keys()].sort((x, y) => x - y)) {
     const track = trackByIndex.get(trackIndex)
     let pieces = piecesByTrack.get(trackIndex)
-    const wholeFile = track.duration <= WHOLE_FILE_SEC
+    // A short file is read whole (one seek-free pass) only while that is cheap: not much more audio than its windows.
+    // A book of 52 ten-minute files with one chapter each would otherwise be read almost whole (Hollywood, Ending:
+    // 31,300 s), over the budget.
+    const windowsSec = pieces.reduce((total, piece) => total + piece.localDur, 0)
+    const wholeFile = track.duration <= WHOLE_FILE_SEC && track.duration <= WHOLE_FILE_MAX_RATIO * windowsSec
     if (wholeFile) pieces = [{ localStart: 0, localDur: track.duration }]
     for (const piece of pieces.sort((x, y) => x.localStart - y.localStart)) {
       const atJoint = touchesJoint(track, piece.localStart, piece.localStart + piece.localDur)
@@ -389,10 +395,9 @@ function planSegments(starts, indexes, timeline, T, options) {
     }
   }
 
+  // More than BUDGET_SEC is no error: the runner analyses what its deadline allows and leaves the rest not-analysed,
+  // for the next round (the pipeline's snap rounds, the client's retry), like every other time limit
   const plannedSec = segments.reduce((total, seg) => total + seg.localDur, 0)
-  if (plannedSec > BUDGET_SEC) {
-    throw new SnapInputError('Too much audio to analyse; lower windowSec or snap fewer chapters')
-  }
 
   // Which segments cover each chapter's window
   const chapterSegments = windows.map((win) => {
