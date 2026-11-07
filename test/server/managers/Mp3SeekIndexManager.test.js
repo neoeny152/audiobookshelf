@@ -218,6 +218,48 @@ describe('Mp3SeekIndexManager', () => {
       expect(finished.firstCall.args[0].data.result.chapters).to.include({ shifted: false, endExtended: false })
     })
 
+    it('keep mode: chapters that are the files (one per file, at the file starts) move with the files', async () => {
+      // Red Rising: four part files, the scanner's four "Part" chapters; the repair makes the first files longer
+      const chapters = [
+        { id: 0, start: 0, end: 100, title: 'Part I' },
+        { id: 1, start: 100, end: 300, title: 'Part II' },
+        { id: 2, start: 300, end: 450, title: 'Part III' }
+      ]
+      const li = item({ audioFiles: [audioFile(0, { duration: 100 }), audioFile(1, { duration: 200 }), audioFile(2, { duration: 150 })], chapters })
+      const fresh = item({ audioFiles: [audioFile(0, { mp3SeekIndex: 'xing', duration: 101.5 }), audioFile(1, { mp3SeekIndex: 'xing', duration: 204 }), audioFile(2, { mp3SeekIndex: 'xing', duration: 152 })], chapters })
+      const { manager, deps } = makeManager()
+      deps.getItem.resolves(fresh)
+      const finished = sinon.spy(TaskManager, 'taskFinished')
+
+      manager.startRepair('u1', li)
+      await waitForFinish()
+      expect(deps.applyChapters.firstCall.args[1]).to.deep.equal([
+        { id: 0, start: 0, end: 101.5, title: 'Part I' },
+        { id: 1, start: 101.5, end: 305.5, title: 'Part II' },
+        { id: 2, start: 305.5, end: 457.5, title: 'Part III' }
+      ])
+      expect(finished.firstCall.args[0].data.result.chapters).to.include({ mode: 'keep', shifted: true, endExtended: false })
+    })
+
+    it('keep mode: chapters a person moved off the file starts keep their times', async () => {
+      const chapters = [
+        { id: 0, start: 0, end: 103, title: 'Part I' },
+        { id: 1, start: 103, end: 300, title: 'Part II' }
+      ]
+      const li = item({ audioFiles: [audioFile(0, { duration: 100 }), audioFile(1, { duration: 200 })], chapters })
+      const fresh = item({ audioFiles: [audioFile(0, { mp3SeekIndex: 'xing', duration: 101.5 }), audioFile(1, { mp3SeekIndex: 'xing', duration: 204 })], chapters })
+      const { manager, deps } = makeManager()
+      deps.getItem.resolves(fresh)
+
+      manager.startRepair('u1', li)
+      await waitForFinish()
+      // only the last end, which ran to the old total, moves
+      expect(deps.applyChapters.firstCall.args[1]).to.deep.equal([
+        { id: 0, start: 0, end: 103, title: 'Part I' },
+        { id: 1, start: 103, end: 305.5, title: 'Part II' }
+      ])
+    })
+
     it('shifts saved chapters when asked', async () => {
       const chapters = [
         { id: 0, start: 0, end: 150, title: 'A' },

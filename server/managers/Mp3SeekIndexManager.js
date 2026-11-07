@@ -31,7 +31,7 @@ const { applyChapters } = require('../utils/applyChapters')
  * @typedef ChapterOutcome
  * @property {number} count
  * @property {'keep'|'shift'} mode
- * @property {boolean} shifted - times moved with the files (mode shift)
+ * @property {boolean} shifted - times moved with the files (mode shift, or chapters that are the files in any mode)
  * @property {boolean} endExtended - mode keep: only the last end moved from the old total to the new one
  * @property {boolean} restored - restore: saved chapters put back as they were before the repair
  * @property {number} maxShift
@@ -768,8 +768,11 @@ class Mp3SeekIndexManager {
     // Starts may all stay (only the last file grew) while the last end still moves, so the totals count too
     if (!oldChapters.length || !sameFiles || (maxShift < 0.001 && Math.abs(newTotalDuration - oldTotalDuration) < 0.001)) return outcome
     const current = (fresh.media.chapters || []).map(plainChapter)
-    // Only an explicit request moves chapter times, and only chapters nobody changed meanwhile
-    if (mode === 'shift') {
+    // Only an explicit request moves chapter times, and only chapters nobody changed meanwhile. Exception: chapters
+    // that are the files themselves (one per file, starting where each file started) mark the file joins, which moved;
+    // kept, they would sit off the new joins (Red Rising: Part III 48 s before its file) and no longer equal the
+    // scanner's chapters, so the chapter step took them for a person's edit
+    if (mode === 'shift' || isFileChapters(oldChapters, oldDurations)) {
       if (!chaptersEqual(current, oldChapters.map(plainChapter))) return outcome
       await this.applyChapters(fresh, shiftedChapters)
       outcome.shifted = true
@@ -855,6 +858,24 @@ function toRelPath(itemDir, filePath) {
 
 function plainChapter(c, index) {
   return { id: c.id ?? index, start: c.start, end: c.end, title: c.title }
+}
+
+/**
+ * Whether the chapters are one per file, each starting where its file starts and ending where it ends (what the
+ * scanner makes for a book in part files without embedded chapters).
+ *
+ * @param {Object[]} chapters
+ * @param {number[]} durations - the files' durations, in timeline order
+ * @returns {boolean}
+ */
+function isFileChapters(chapters, durations) {
+  if (!Array.isArray(chapters) || chapters.length < 2 || chapters.length !== durations.length) return false
+  let offset = 0
+  return chapters.every((c, i) => {
+    const ok = Math.abs(c.start - offset) < 0.01 && Math.abs(c.end - (offset + durations[i])) < 0.01
+    offset += durations[i]
+    return ok
+  })
 }
 
 function chaptersEqual(a, b) {
