@@ -225,9 +225,9 @@ describe('chapterSnapRunner', () => {
   it('lets a verifier set speech and lower confidence but not move starts', async () => {
     const verifier = {
       verify: sinon.spy(async ({ proposals }) => {
-        expect(() => {
-          proposals[1].proposedStart = 1
-        }).to.throw(TypeError)
+        // frozen (a write throws only in strict mode, which this file is not)
+        expect(Object.isFrozen(proposals)).to.equal(true)
+        expect(Object.isFrozen(proposals[1])).to.equal(true)
         return [
           { index: 1, speech: { text: 'Chapter one' }, confidence: 'low', proposedStart: 1 },
           { index: 2, confidence: 'high' }
