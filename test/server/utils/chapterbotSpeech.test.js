@@ -501,9 +501,9 @@ describe('chapterbotSpeech', () => {
     })
 
     it('reports speech.expected = false only for front and back matter titles', () => {
-      const unspoken = ['Dedication', 'Epigraph', 'Foreword', 'Preface', 'Acknowledgments', 'Acknowledgements', 'Opening Credits', 'End Credits', 'Introduction', 'Copyright', 'About the Author', 'Also by Julie Clark', 'Praise for The Last Flight', '2. Dedication', 'CREDITS', '01 - Dedication', '1 Opening Credits', 'Track 02 - Credits', 'Forward', 'Contents']
+      const unspoken = ['Dedication', 'Epigraph', 'Foreword', 'Preface', 'Acknowledgments', 'Acknowledgements', 'Opening Credits', 'End Credits', 'Introduction', 'Copyright', 'About the Author', 'Also by Julie Clark', 'Praise for The Last Flight', '2. Dedication', 'CREDITS', '01 - Dedication', '1 Opening Credits', 'Track 02 - Credits', 'Forward', 'Contents', 'Bonus: Interview with Julia Whelan, Zac Chastain and John Green', 'Bonus Chapter', 'An Interview with the Author', 'A Conversation with Julie Clark', 'Bonus Material', 'Q&A with the Author', 'Author Interview']
       for (const title of unspoken) expect(isHeadingExpected(title), title).to.equal(false)
-      const spoken = ['Claire', 'Eva', 'Prologue', 'Epilogue', 'Chapter 1', 'Part 2', 'The End of the Affair', 'Credit Where Due', 'Ending', 'Forward March', 'Contents Under Pressure', '1984', '', null]
+      const spoken = ['Claire', 'Eva', 'Prologue', 'Epilogue', 'Chapter 1', 'Part 2', 'The End of the Affair', 'Credit Where Due', 'Ending', 'Forward March', 'Contents Under Pressure', 'Interview', 'The Interview', '1984', '', null]
       for (const title of spoken) expect(isHeadingExpected(title), String(title)).to.equal(true)
       expect(assessSpeech('Opening Credits', '', 'This is Macmillan Audio.').expected).to.equal(false)
       expect(assessSpeech('Claire', '', 'Clare.').expected).to.equal(true)

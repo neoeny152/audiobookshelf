@@ -409,7 +409,16 @@ const UNSPOKEN_TITLE_STARTS = Object.freeze(
     'back matter',
     'publishers note',
     'a note from the publisher',
-    'bonus material',
+    // Audible bonus tracks after the book: "Bonus: Interview with the author", "Bonus Material", "A Conversation with..."
+    'bonus',
+    'interview with',
+    'an interview with',
+    'author interview',
+    'a conversation with',
+    'conversation with',
+    'in conversation with',
+    'q a',
+    'author q a',
     // publisher promos and closing lines after the credits (Hachette's "Raising Readers")
     'raising readers',
     'end of',
