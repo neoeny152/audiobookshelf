@@ -32,6 +32,8 @@ const FIRST_BEFORE = 20
 const FIRST_AFTER = 15
 /** A bare number heading is found only with at least this much silence on both sides */
 const ISOLATED_GAP_SEC = 0.4
+/** With a shared ladder budget: wider searches that find nothing before the rest of the book skips them */
+const LADDER_GIVE_UP = 3
 /** Wider windows (seconds each side) tried in turn when the heading is not in the first one */
 const LADDER = [60, 180]
 /** Budget estimate per request: fixed cost plus per second of audio (base.en on the test box: ~30x real time) */
@@ -230,10 +232,13 @@ function mergeWords(into, words) {
  * @param {number} [params.deadlineMs]
  * @param {number} [params.maxStarts]
  * @param {Function} [params.fallback] - plain verify({proposals, timeline, signal}) for a sidecar without /v1/transcribe
+ * @param {{hits: number, misses: number}} [params.ladder] - shared across the requests of one book (the auto pipeline's
+ *   chunks): after LADDER_GIVE_UP wider searches that found nothing and none that found a heading, the wider windows are
+ *   skipped (the narrator does not read the headings; each search costs 8 minutes of transcription)
  * @param {{ref: number, found: number}[]} [params.seedAnchors] - headings found before (e.g. by an earlier chunk of
  *   the auto pipeline's speech check, which keeps its verdicts across restarts): reference start -> located start
  */
-function createLocator({ titles, skipReasons = new Set(), leadSec = 0.25, cacheKey = null, client = chapterbotClient, now = Date.now, deadlineMs = speech.VERIFY_DEADLINE_MS, maxStarts = speech.MAX_VERIFY_STARTS, fallback = null, seedAnchors = [] }) {
+function createLocator({ titles, skipReasons = new Set(), leadSec = 0.25, cacheKey = null, client = chapterbotClient, now = Date.now, deadlineMs = speech.VERIFY_DEADLINE_MS, maxStarts = speech.MAX_VERIFY_STARTS, fallback = null, seedAnchors = [], ladder = null }) {
   const deadlineAt = now() + deadlineMs
   const cost = (sec) => EST_MS_PER_REQUEST + EST_MS_PER_AUDIO_SEC * sec
 
@@ -339,8 +344,12 @@ function createLocator({ titles, skipReasons = new Set(), leadSec = 0.25, cacheK
             const shift = plainAtStart && !plainAtStart.late && !plainAtStart.early ? headingShift(title, plainAtStart.heard) : null
             settled = !!plainAtStart && !plainAtStart.late && !plainAtStart.early && (plainAtStart.heading || (shift !== null && shift === lastShift))
             lastShift = shift
+            // a book whose wider searches keep finding nothing does not read its headings: stop paying for them
+            const ladderOff = !!ladder && ladder.hits === 0 && ladder.misses >= LADDER_GIVE_UP
+            let laddered = false
             for (const w of LADDER) {
-              if (hit || settled) break
+              if (hit || settled || ladderOff) break
+              laddered = true
               const from = center - w
               const to = center + w
               if (deadlineAt - now() < cost(to - from)) {
@@ -352,6 +361,10 @@ function createLocator({ titles, skipReasons = new Set(), leadSec = 0.25, cacheK
               }
               mergeWords(words, await transcribe(from, to))
               hit = pick(words, from, to)
+            }
+            if (ladder && laddered && hit !== undefined) {
+              if (hit) ladder.hits++
+              else ladder.misses++
             }
           }
         } catch (error) {
@@ -440,6 +453,7 @@ function createLocator({ titles, skipReasons = new Set(), leadSec = 0.25, cacheK
 
 module.exports = {
   LADDER,
+  LADDER_GIVE_UP,
   PREDICT_MIN_MOVE,
   timedTokens,
   searchKey,

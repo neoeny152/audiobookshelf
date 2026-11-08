@@ -4,7 +4,7 @@ const sinon = require('sinon')
 const Logger = require('../../../server/Logger')
 const chapterSnap = require('../../../server/utils/chapterSnap')
 const chapterSnapRunner = require('../../../server/utils/chapterSnapRunner')
-const { timedTokens, searchKey, findHeadings, startBefore, mergeWords, createLocator, _anchorCache } = require('../../../server/utils/chapterLocate')
+const { LADDER, LADDER_GIVE_UP, timedTokens, searchKey, findHeadings, startBefore, mergeWords, createLocator, _anchorCache } = require('../../../server/utils/chapterLocate')
 
 /** Words for a book where chapter k's heading is spoken at headings[k]: filler every second, the heading two words */
 function bookWords(headings) {
@@ -362,6 +362,22 @@ describe('chapterLocate', () => {
       expect(client.transcribe.callCount).to.equal(1)
       expect(client.transcribe.firstCall.args[0].ranges[0].start).to.be.closeTo(2000 - 20, 1e-9)
       expect(client.transcribe.firstCall.args[0].ranges[0].start + client.transcribe.firstCall.args[0].ranges[0].length).to.be.closeTo(2039.75 + 15, 1e-9)
+    })
+
+    it('with a shared ladder budget, stops the wider searches after LADDER_GIVE_UP that found nothing', async () => {
+      // Open Throat: the narrator reads no headings; every wider search (2 and 6 minute windows) finds nothing
+      const client = fakeClient(bookWords([]))
+      const ladder = { hits: 0, misses: 0 }
+      const many = ['Opening', ...Array.from({ length: 6 }, (_, i) => `Chapter ${i + 1}`)]
+      const { verdicts } = await createLocator({ titles: many, client, ladder }).verify({
+        proposals: proposals([1, 2, 3, 4, 5, 6].map((i) => [i, i * 500])),
+        timeline,
+        signal: null
+      })
+      expect(verdicts).to.have.length(6)
+      expect(ladder).to.deep.equal({ hits: 0, misses: LADDER_GIVE_UP })
+      // first window for each, wider windows only for the first LADDER_GIVE_UP
+      expect(client.transcribe.callCount).to.equal(6 + LADDER_GIVE_UP * LADDER.length)
     })
 
     it('reports a busy sidecar', async () => {

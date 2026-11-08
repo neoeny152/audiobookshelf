@@ -1414,10 +1414,12 @@ class AutoPipelineManager extends EventEmitter {
     if (plain.unchecked.length || typeof this.speechClient.transcribe !== 'function') return plain
 
     const locateWanted = snap.chapters.filter((c) => this.needsLocate(c, speech[String(c.index)]))
+    // one budget for the wider searches of the whole book (chapterLocate LADDER_GIVE_UP)
+    const ladder = { hits: 0, misses: 0 }
     const located = await this.runSpeechChunks({
       wanted: locateWanted,
       done: (c) => !!speech[String(c.index)]?.locate,
-      makeVerifier: () => chapterLocate.createLocator({ ...common, leadSec: chapterSnap.DEFAULT_OPTIONS.leadSec, fallback: chapterbotSpeech.createVerifier({ ...common, batchSize: SPEECH_CHUNK }), seedAnchors: this.locatedAnchors(snap, speech) }),
+      makeVerifier: () => chapterLocate.createLocator({ ...common, leadSec: chapterSnap.DEFAULT_OPTIONS.leadSec, fallback: chapterbotSpeech.createVerifier({ ...common, batchSize: SPEECH_CHUNK }), seedAnchors: this.locatedAnchors(snap, speech), ladder }),
       store: (v) => {
         const entry = speech[String(v.index)]
         if (!entry) return
