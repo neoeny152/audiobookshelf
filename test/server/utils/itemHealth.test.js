@@ -71,6 +71,41 @@ describe('itemHealth', () => {
     expect(health({ state, asin: 'B0OTHER001' }).chapters.audible).to.equal(null)
   })
 
+  it('another Audible edition (runtime off, the pipeline checked the file chapters): its count is not compared', () => {
+    // Then She Was Gone: the files' 67 chapters, Audible's edition 88 s longer with 73 rows (5 part titles read just
+    // before a chapter, 68 places); the pipeline checked the file chapters and applied or kept them
+    const files = Array.from({ length: 4 }, (_, i) => ({ title: `00${i + 1}`, start: i * 500, end: (i + 1) * 500 }))
+    const source = { kind: 'scanner', fallbackFrom: 'mismatch', asin: ASIN, diffSec: 87.854, runtimeSec: 2087.854, chapters: 5, groups: 4 }
+    const state = { chapters: { result: 'kept', reason: 'already-correct', appliedHash: chapterPlan.chaptersHash(files), source } }
+    const result = health({ chapters: files, state })
+    expect(result.issues).to.deep.equal([])
+    expect(result.next).to.equal(null)
+    expect(result.chapters.kind).to.equal('pipeline')
+    expect(result.chapters.audible).to.deep.equal({ count: 5, runtimeSec: 2087.854, edition: 'mismatch', diffSec: 87.854, groups: 4 })
+  })
+
+  it('another Audible edition, file chapters not checked yet: they come from the files, the count is not compared', () => {
+    const source = { kind: 'scanner', fallbackFrom: 'mismatch', asin: ASIN, diffSec: 62.04, runtimeSec: 2062.04, chapters: 3, groups: 3 }
+    const result = health({ chapters: scannerChapters, state: { chapters: { result: 'needs-review', source } } })
+    expect(result.issues).to.deep.equal(['chapters-from-files', 'chapters-unverified'])
+  })
+
+  it('file chapters much coarser than another Audible edition: chapters-coarse, even when checked and kept', () => {
+    // Red Rising: 4 files, one "Part" chapter each, all four starts confirmed; Audible's edition (83 s off) has 50 chapters
+    const parts = scannerChapters
+    const source = { kind: 'scanner', fallbackFrom: 'mismatch', asin: ASIN, diffSec: 83.047, runtimeSec: 2083.047, chapters: 50, groups: 50 }
+    const state = { chapters: { result: 'kept', reason: 'already-correct', appliedHash: chapterPlan.chaptersHash(parts), source } }
+    const result = health({ chapters: parts, state })
+    expect(result.issues).to.deep.equal(['chapters-coarse'])
+    expect(result.next).to.equal('chapters')
+    // a state from before the place count was stored uses the row count
+    const old = { chapters: { ...state.chapters, source: { ...source, groups: undefined } } }
+    expect(health({ chapters: parts, state: old }).issues).to.deep.equal(['chapters-coarse'])
+    // twice as many places is coarse, fewer is another edition's split
+    expect(health({ chapters: parts, state: { chapters: { ...state.chapters, source: { ...source, groups: 4 } } } }).issues).to.deep.equal(['chapters-coarse'])
+    expect(health({ chapters: parts, state: { chapters: { ...state.chapters, source: { ...source, groups: 3 } } } }).issues).to.deep.equal([])
+  })
+
   it('a book without chapters, or without audio', () => {
     expect(health({ chapters: [] }).issues).to.deep.equal(['chapters-from-files', 'chapters-unverified'])
     expect(health({ chapters: [] }).chapters).to.include({ kind: 'none', end: null })

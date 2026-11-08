@@ -795,8 +795,30 @@ describe('AutoPipelineManager', () => {
       await setLibrarySettings({ autoEpub: false })
       await addItems([id])
       await runAll()
-      expect(stateOf(id).chapters.source).to.include({ kind: 'scanner', fallbackFrom: 'mismatch' })
+      expect(stateOf(id).chapters.source).to.include({ kind: 'scanner', fallbackFrom: 'mismatch', chapters: 5, groups: 5 })
+      expect(stateOf(id).chapters).to.include({ result: 'kept', reason: 'already-correct', current: 'scanner' })
+      // checked and kept: recognised as the pipeline's from now on (item health no longer calls them unchecked)
+      const files = (await getItem(id)).media.chapters.map((c) => ({ title: c.title, start: c.start, end: c.end }))
+      expect(stateOf(id).chapters.appliedHash).to.equal(chapterPlan.chaptersHash(files))
+    })
+
+    it('a second run over file chapters the pipeline checked checks them again instead of finding no chapter source', async () => {
+      bookFinder.chapters = audibleChapters({ runtimeMs: (T + 120) * 1000 })
+      pauses = [1000, 2000, 3000].map((t) => [t - 2, t + 0.5])
+      speech.headingFor = (start) => `part${Math.round(start / FILE_SEC)}`
+      const id = await createItem({ asin: ASIN })
+      await setLibrarySettings({ autoEpub: false })
+      await addItems([id])
+      await runAll()
       expect(stateOf(id).chapters).to.include({ result: 'kept', reason: 'already-correct' })
+      const updates = events('item_updated').length
+
+      await manager.runItem(await getItem(id), await Database.libraryModel.findByPk(libraryId))
+      await runAll()
+      expect(stateOf(id).status).to.equal('done')
+      expect(stateOf(id).chapters.source).to.include({ kind: 'scanner', fallbackFrom: 'mismatch' })
+      expect(stateOf(id).chapters).to.include({ result: 'kept', reason: 'already-correct', current: 'pipeline' })
+      expect(events('item_updated')).to.have.length(updates)
     })
 
     it('a near Audible source (within 30 s) is never applied without review', async () => {

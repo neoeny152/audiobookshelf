@@ -1638,7 +1638,7 @@ class AutoPipelineManager extends EventEmitter {
       const data = await this.getBookFinder().findChapters(lookupAsin, region)
       const audible = chapterPlan.pickAudibleSource(data, T)
       this.log(state, 'chapters', `Audible chapters ${lookupAsin}/${region}: ${audible.result}${audible.diffSec !== null ? `, ${audible.variant} runtime off by ${audible.diffSec}s` : ''}`)
-      const candidate = { kind: audible.result, asin: lookupAsin, region, variant: audible.variant, diffSec: audible.diffSec, runtimeSec: audible.runtimeSec, isAccurate: audible.isAccurate, chapters: audible.chapters.length }
+      const candidate = { kind: audible.result, asin: lookupAsin, region, variant: audible.variant, diffSec: audible.diffSec, runtimeSec: audible.runtimeSec, isAccurate: audible.isAccurate, chapters: audible.chapters.length, groups: chapterPlan.chapterGroups(audible.chapters) }
       const better = audible.result in RANK && (!proposedInput || RANK[audible.result] < RANK[source.kind])
       if (better) {
         source = candidate
@@ -1647,7 +1647,9 @@ class AutoPipelineManager extends EventEmitter {
       if (source.kind === 'aligned') break
     }
     if (!proposedInput) {
-      if (kind === 'scanner' && current.length >= 2) {
+      // no Audible list fits the audio: the book's own chapters are checked instead, the files' (scanner) or the ones an
+      // earlier run checked or applied (pipeline), which would otherwise turn into "no chapter source" on every run after
+      if ((kind === 'scanner' || kind === 'pipeline') && current.length >= 2) {
         source = { ...(source || {}), kind: 'scanner', fallbackFrom: source?.kind || null }
         proposedInput = current
       } else {
@@ -1752,7 +1754,8 @@ class AutoPipelineManager extends EventEmitter {
       }
       if (chapterPlan.chaptersEqual(proposed, current)) {
         await this.store.removeAnalysis(libraryItem.id).catch(() => {})
-        state.chapters = { ...base, result: 'kept', reason: 'already-correct' }
+        // the chapters passed the whole check: recognised as the pipeline's from now on (item health, later runs)
+        state.chapters = { ...base, result: 'kept', reason: 'already-correct', ...(state.dryRun ? {} : { appliedHash: chapterPlan.chaptersHash(current) }) }
         if (state.dryRun) state.chapters.would = 'would keep the chapters (already correct)'
         this.log(state, 'chapters', 'kept: the chapters are already correct')
         return this.advance(state, settings, 'chapters')

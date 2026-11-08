@@ -188,6 +188,49 @@ function pickAudibleSource(data, T) {
 }
 
 /**
+ * Another edition's chapter list (an Audible runtime that does not fit the audio) only says how finely the book is
+ * divided: its times are not this audio's. Starts closer than GROUP_GAP_SEC are one place in the book (a part title or
+ * a narrator's name read just before the chapter: "Part 1", "Meg", "Chapter 1" within seconds).
+ */
+const GROUP_GAP_SEC = 15
+/**
+ * The current chapters are coarser than the book when that edition has at least COARSE_FACTOR times as many places,
+ * i.e. the current chapters are on average at least twice as long as the book's. Editions of the same book differ by a
+ * few front/back matter rows and part titles (Full Library: 0.90 to 1.07 times as many); file chapters that are the
+ * book's parts or its files have 3 to 12.5 times fewer (Red Rising 4 parts vs 50 chapters).
+ */
+const COARSE_FACTOR = 2
+
+/**
+ * How many places in the book a chapter list marks (starts more than GROUP_GAP_SEC apart count once).
+ *
+ * @param {{start: number}[]} chapters
+ * @returns {number}
+ */
+function chapterGroups(chapters) {
+  let groups = 0
+  let last = -Infinity
+  for (const c of chapters || []) {
+    const start = Number(c.start)
+    if (!Number.isFinite(start)) continue
+    if (start - last > GROUP_GAP_SEC) groups++
+    last = start
+  }
+  return groups
+}
+
+/**
+ * Whether a chapter list is much coarser than another edition of the book (see COARSE_FACTOR).
+ *
+ * @param {number} count - current chapters
+ * @param {number} editionGroups - chapterGroups of the other edition's list
+ * @returns {boolean}
+ */
+function coarserThanEdition(count, editionGroups) {
+  return count > 0 && editionGroups >= COARSE_FACTOR * count
+}
+
+/**
  * Audio fingerprint: the sorted ino, size and duration of the included audio files. Changes when a file is added,
  * removed or still being copied.
  *
@@ -604,6 +647,10 @@ module.exports = {
   ALIGNED_SEC,
   ALIGNED_FRACTION,
   NEAR_SEC,
+  GROUP_GAP_SEC,
+  COARSE_FACTOR,
+  chapterGroups,
+  coarserThanEdition,
   chaptersHash,
   chaptersEqual,
   classifyChapters,

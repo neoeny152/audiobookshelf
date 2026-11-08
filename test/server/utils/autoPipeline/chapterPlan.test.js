@@ -445,4 +445,21 @@ describe('autoPipeline chapterPlan', () => {
     ).to.equal(false)
     expect(plan.chaptersEqual(a, a.slice(0, 1))).to.equal(false)
   })
+  describe('chapterGroups / coarserThanEdition', () => {
+    it('counts a part title or a narrator label read just before a chapter once', () => {
+      // The Calamity Club's Audible list: "Part 1" 749, "Meg" 796, "Chapter 1" 798, then "Chapter 2" 1586
+      const starts = [0, 20, 28, 749, 796, 798, 1586, 3330, 4500, 4502]
+      expect(plan.chapterGroups(starts.map((start) => ({ start })))).to.equal(7) // 0 | 20, 28 | 749 | 796, 798 | 1586 | 3330 | 4500, 4502
+      expect(plan.chapterGroups([])).to.equal(0)
+      expect(plan.chapterGroups(null)).to.equal(0)
+    })
+
+    it('coarse only when the edition marks at least twice as many places', () => {
+      expect(plan.coarserThanEdition(4, 50)).to.equal(true) // Red Rising parts
+      expect(plan.coarserThanEdition(25, 80)).to.equal(true) // The Night Circus files
+      expect(plan.coarserThanEdition(67, 68)).to.equal(false) // The Perfect Marriage
+      expect(plan.coarserThanEdition(58, 52)).to.equal(false) // Leviathan Falls (more than the edition)
+      expect(plan.coarserThanEdition(0, 10)).to.equal(false)
+    })
+  })
 })

@@ -34,11 +34,22 @@ function getItemHealth({ libraryItem, pipelineState, scannerChapters, processing
   const current = media.chapters || []
   const kind = chapterPlan.classifyChapters(current, scannerChapters, pipelineState?.chapters?.appliedHash)
   const source = pipelineState?.chapters?.source
+  // the pipeline fell back to the book's own chapters because the Audible edition's runtime does not fit this audio:
+  // that edition's chapter count is not this audio's, it only says how finely the book is divided (see COARSE_FACTOR)
+  const otherEdition = source?.kind === 'scanner' && source.fallbackFrom === 'mismatch'
+  const audible =
+    source?.asin && source.asin === media.asin && source.chapters
+      ? {
+          count: source.chapters,
+          runtimeSec: source.runtimeSec,
+          ...(otherEdition ? { edition: 'mismatch', diffSec: source.diffSec ?? null, groups: source.groups ?? source.chapters } : {})
+        }
+      : null
   const chapters = {
     count: current.length,
     kind,
     end: current.length ? current[current.length - 1].end : null,
-    audible: source?.asin && source.asin === media.asin && source.chapters ? { count: source.chapters, runtimeSec: source.runtimeSec } : null
+    audible
   }
 
   const issues = []
@@ -48,7 +59,10 @@ function getItemHealth({ libraryItem, pipelineState, scannerChapters, processing
     if (!match.asin) issues.push(LOW_CONFIDENCE_REASONS.has(match.reason) ? 'low-confidence' : 'unmatched')
     if (kind === 'scanner' || kind === 'none') issues.push('chapters-from-files')
     if (chapters.end !== null && Math.abs(chapters.end - (stored + drift)) > chapterPlan.NEAR_SEC) issues.push('chapters-length')
-    if (chapters.audible && chapters.audible.count !== chapters.count) issues.push('chapters-count')
+    if (audible?.edition === 'mismatch') {
+      // the file chapters are the book's parts or its files, not its chapters
+      if (chapterPlan.coarserThanEdition(chapters.count, audible.groups)) issues.push('chapters-coarse')
+    } else if (audible && audible.count !== chapters.count) issues.push('chapters-count')
     if (kind !== 'pipeline') issues.push('chapters-unverified')
   }
   let next = null
