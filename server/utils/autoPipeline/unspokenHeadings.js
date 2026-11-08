@@ -1,0 +1,257 @@
+/**
+ * Books whose narrator does not read the chapter headings (pure, no I/O).
+ *
+ * The speech check confirms a start by hearing its heading ("Chapter 12") right after it. Many productions never read
+ * the headings, or read something else in their place: Open Throat and I'm Thinking of Ending Things start every
+ * chapter straight with the prose, Ripe reads a dictionary entry ("Exocarp. Noun. 1. The outermost layer..."), Listen
+ * for the Lie opens every podcast episode with the same jingle ("Listen for the Lie podcast with Ben Owens. Episode
+ * 1."), We'll Prescribe You a Cat has music after each "Part N: Name" start. Their starts are aligned and sit inside the
+ * long silence the producer puts between chapters, but no heading can ever be heard, so every chapter was flagged.
+ *
+ * Book-level rule. Chapters are grouped into families: numbered titles with the same words ("Chapter #", "Part #",
+ * "Episode # pt #", "Interlude #"), and starts whose speech opens with the same words (a jingle). A family is unspoken
+ * when it has at least UNSPOKEN_MIN_MEMBERS starts that expect a heading and fewer than half of them heard it (a start
+ * flagged LATE or EARLY counts as heard: the narrator reads headings, the start is off). In an unspoken family a start
+ * whose heading was not heard is confirmed by the chapter gap when
+ * - its snap confidence is high, it moved at most GAP_MAX_DELTA_SEC, and it is neither LATE nor EARLY
+ * - it sits in a pause of at least GAP_MIN_SEC and at least GAP_MEDIAN_FRACTION of the family's median start pause
+ *   (the first chapter after the opening credits only needs GAP_MIN_SEC: that gap is the credits' own)
+ * - no other heading was heard there (unless it is the family's spoken pattern, see spokenPattern), and the title is
+ *   not the last thing said before it (then the start is after its own heading)
+ * and at least GAP_MIN_SHARE of the family's unheard starts are confirmed that way. A family where the unheard starts
+ * do not consistently sit in the chapter gap confirms none of them: those are the books whose list is off.
+ *
+ * Spoken titles: when an unspoken family's starts consistently open with a short heading of their own (the word before
+ * a marker that repeats, "Exocarp. Noun."; or a short lead that repeats, the POV name "Rowan." / "Fen."), those words
+ * are offered as titles. They are never applied without a person choosing them.
+ */
+
+const chapterbotSpeech = require('../chapterbotSpeech')
+
+const UNSPOKEN_MIN_MEMBERS = 3
+const GAP_MIN_SEC = 1.5
+const GAP_MEDIAN_FRACTION = 0.5
+const GAP_MAX_DELTA_SEC = 2
+const GAP_MIN_SHARE = 0.8
+/** A recurring opening: the same first words at this many starts at least */
+const OPENING_WORDS = 3
+/** Spoken pattern: share of a family's starts that have to follow it */
+const PATTERN_MIN_SHARE = 0.6
+/** ...a lead of at most this many words */
+const PATTERN_MAX_LEAD = 3
+const PATTERN_STOP = new Set(['the', 'a', 'an', 'of', 'and', 'i', 'to', 'in', 'it', 'is', 'was', 'he', 'she', 'we', 'you', 'they', 'my', 'his', 'her'])
+
+/**
+ * The family of a numbered title: its words with every number as '#', the subtitle after ':' or ' - ' dropped
+ * ("Episode 1 pt 2 - The Sweetest Girl" -> "episode # pt #", "Part 3: Koyuki" -> "part #", "Chapter Twelve" ->
+ * "chapter #", "One" -> "#"); null for a title without a number.
+ *
+ * @param {string} title
+ * @returns {string|null}
+ */
+function titleFamily(title) {
+  const t = String(title || '')
+  const cut = t.split(/\s*(?::|\s[-–—]\s)\s*/)[0] || t
+  const out = []
+  for (const w of chapterbotSpeech.tokens(cut)) {
+    const v = /^\d+$/.test(w) ? '#' : w
+    if (v === '#' && out[out.length - 1] === '#') continue
+    out.push(v)
+  }
+  return out.includes('#') ? out.join(' ') : null
+}
+
+function plainWords(text) {
+  return String(text || '')
+    .toLowerCase()
+    .replace(/[’']/g, '')
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean)
+}
+
+/** The first OPENING_WORDS words of the speech after a start, when one of them is a real word; null otherwise */
+function openingKey(after) {
+  const w = plainWords(after).slice(0, OPENING_WORDS)
+  if (w.length < OPENING_WORDS || !w.some((x) => x.length >= 4 && !/^\d+$/.test(x))) return null
+  return w.join(' ')
+}
+
+/** The title is the last thing said before the start ("...my only witness. Thursday."): the start follows its heading */
+function titleEndsBefore(title, before) {
+  const tt = chapterbotSpeech.tokens(title).filter((t) => t !== 'the' && t !== 'a' && t !== 'of')
+  if (!tt.length) return false
+  const tail = chapterbotSpeech.tokens(before).slice(-tt.length)
+  return tail.length === tt.length && tt.every((t, k) => tail[k] === t)
+}
+
+function pauseOf(c) {
+  return Number(c.pause?.duration ?? (c.pause ? c.pause.end - c.pause.start : NaN))
+}
+
+function median(values) {
+  const v = values.filter((x) => Number.isFinite(x)).sort((a, b) => a - b)
+  if (!v.length) return null
+  const m = Math.floor(v.length / 2)
+  return v.length % 2 ? v[m] : (v[m - 1] + v[m]) / 2
+}
+
+/**
+ * Words of the speech after a start, with their original spelling (punctuation dropped) and whether punctuation follows.
+ */
+function leadWords(after, n) {
+  const s = String(after || '')
+  const re = /[A-Za-z0-9’']+/g
+  const out = []
+  let m
+  while ((m = re.exec(s)) && out.length < n) {
+    const next = s.slice(m.index + m[0].length, m.index + m[0].length + 1)
+    out.push({ raw: m[0].replace(/[’']$/, ''), w: m[0].toLowerCase().replace(/[’']/g, ''), stop: /[.,;:!?]/.test(next) })
+  }
+  return out
+}
+
+/**
+ * The heading the narrator reads at the starts of a family in place of the title, if one is read consistently:
+ * - marker: a word that follows a 1..PATTERN_MAX_LEAD word lead at PATTERN_MIN_SHARE of the starts ("Exocarp. Noun.",
+ *   "Black hole. Noun.", "Mother, noun"); the lead is the heading
+ * - repeated lead: a 1..2 word lead closed by punctuation at PATTERN_MIN_SHARE of the starts, with the same leads
+ *   coming back (at most half as many different ones as starts: POV names "Rowan." "Fen." "Dominic,")
+ *
+ * @param {{index: number, after: string}[]} starts
+ * @returns {{kind: 'marker'|'repeated-lead', marker?: string, leads: Map<number, string>}|null} leads by chapter index
+ */
+function spokenPattern(starts) {
+  if (starts.length < UNSPOKEN_MIN_MEMBERS) return null
+  const words = starts.map((s) => ({ index: s.index, w: leadWords(s.after, PATTERN_MAX_LEAD + 1) }))
+  const need = Math.ceil(PATTERN_MIN_SHARE * starts.length)
+  // marker word
+  const markerCount = new Map()
+  for (const { w } of words) {
+    const seen = new Set()
+    for (let k = 1; k <= PATTERN_MAX_LEAD && k < w.length; k++) {
+      const m = w[k].w
+      if (m.length < 3 || /^\d+$/.test(m) || PATTERN_STOP.has(m) || seen.has(m)) continue
+      seen.add(m)
+      markerCount.set(m, (markerCount.get(m) || 0) + 1)
+    }
+  }
+  let marker = null
+  for (const [m, n] of markerCount) if (n >= need && (!marker || n > markerCount.get(marker))) marker = m
+  if (marker) {
+    const leads = new Map()
+    for (const { index, w } of words) {
+      const k = w.findIndex((x, j) => j >= 1 && j <= PATTERN_MAX_LEAD && x.w === marker)
+      if (k >= 1) leads.set(index, w.slice(0, k).map((x) => x.raw).join(' '))
+    }
+    // a heading differs from start to start; the same lead everywhere is a jingle ("Listen for the Lie podcast")
+    const distinct = new Set([...leads.values()].map((v) => v.toLowerCase()))
+    return distinct.size * 2 > leads.size ? { kind: 'marker', marker, leads } : null
+  }
+  // repeated short lead
+  const leads = new Map()
+  for (const { index, w } of words) {
+    const k = w.findIndex((x) => x.stop)
+    if (k >= 0 && k < 2 && !w.slice(0, k + 1).some((x) => /^\d+$/.test(x.w) || PATTERN_STOP.has(x.w))) leads.set(index, w.slice(0, k + 1).map((x) => x.raw).join(' '))
+  }
+  const distinct = new Set([...leads.values()].map((v) => v.toLowerCase()))
+  if (leads.size >= need && distinct.size * 2 <= leads.size) return { kind: 'repeated-lead', leads }
+  return null
+}
+
+function asTitle(lead) {
+  const s = String(lead || '').trim()
+  if (!s || /^\d+$/.test(s)) return null
+  return s.charAt(0).toUpperCase() + s.slice(1)
+}
+
+/**
+ * Starts confirmed by the chapter gap in books (or title families) whose headings are not read, and the headings the
+ * narrator reads in their place.
+ *
+ * @param {{index: number, title: string, confidence?: string, delta?: number, pause?: {duration?: number, start?: number, end?: number}|null, speech?: Object|null}[]} chapters
+ *   snap chapters with speech verdicts, in order
+ * @param {{headingConfirmed?: (c: Object) => boolean}} [opts] - whether a chapter counts as heard besides
+ *   speech.heading (titles taken from the speech)
+ * @returns {{confirmed: Set<number>, families: {key: string, kind: string, members: number, unheard: number, confirmed: number, accepted: boolean}[], spokenTitles: {index: number, title: string}[]}}
+ */
+function findUnspokenHeadings(chapters, { headingConfirmed = () => false } = {}) {
+  const confirmed = new Set()
+  const families = []
+  const spokenTitles = new Map()
+  if (!Array.isArray(chapters)) return { confirmed, families, spokenTitles: [] }
+  const members = chapters.filter((c) => c.index > 0 && c.speech && c.speech.expected !== false)
+  // the first chapter of the book after opening credits or other front matter that is not read out as a heading
+  const pos = new Map(chapters.map((c, i) => [c.index, i]))
+  const afterFrontMatter = (c) => {
+    const i = pos.get(c.index)
+    if (!(i > 0)) return false
+    for (let k = 0; k < i; k++) if (chapterbotSpeech.isHeadingExpected(chapters[k].title)) return false
+    return true
+  }
+  const heardOk = (c) => c.speech.heading === true || headingConfirmed(c)
+  const groups = new Map()
+  const add = (key, c) => {
+    if (!groups.has(key)) groups.set(key, [])
+    groups.get(key).push(c)
+  }
+  for (const c of members) {
+    const fam = titleFamily(c.title)
+    if (fam) add(`title:${fam}`, c)
+  }
+  // recurring openings among the starts that heard nothing
+  const openings = new Map()
+  for (const c of members) {
+    if (heardOk(c) || c.speech.late || c.speech.early) continue
+    const k = openingKey(c.speech.after)
+    if (k) openings.set(k, (openings.get(k) || 0) + 1)
+  }
+  for (const c of members) {
+    const k = openingKey(c.speech.after)
+    if (k && (openings.get(k) || 0) >= UNSPOKEN_MIN_MEMBERS) add(`opening:${k}`, c)
+  }
+
+  for (const [key, group] of groups) {
+    if (group.length < UNSPOKEN_MIN_MEMBERS) continue
+    const heardish = group.filter((c) => heardOk(c) || c.speech.late || c.speech.early).length
+    if (heardish * 2 >= group.length) continue
+    const unheard = group.filter((c) => !heardOk(c))
+    const pattern = spokenPattern(unheard.map((c) => ({ index: c.index, after: c.speech.after })))
+    const gapMedian = median(group.filter((c) => !afterFrontMatter(c)).map(pauseOf))
+    const minGap = Math.max(GAP_MIN_SEC, GAP_MEDIAN_FRACTION * (gapMedian ?? 0))
+    const gapOk = (c) => {
+      const s = c.speech
+      if (s.late || s.early || c.confidence !== 'high') return false
+      if (Math.abs(Number(c.delta) || 0) > GAP_MAX_DELTA_SEC) return false
+      const d = pauseOf(c)
+      // the gap after the opening credits is the credits' own, not the chapter gap: only the floor applies there
+      if (!Number.isFinite(d) || d < (afterFrontMatter(c) ? GAP_MIN_SEC : minGap)) return false
+      // another heading heard there means a wrong start, unless it is the family's own spoken heading ("6. Noun.")
+      if (s.heard && !(pattern?.kind === 'marker' && pattern.leads.has(c.index))) return false
+      return !titleEndsBefore(c.title, s.before)
+    }
+    const ok = unheard.filter(gapOk)
+    const accepted = ok.length > 0 && ok.length >= GAP_MIN_SHARE * unheard.length
+    if (accepted) for (const c of ok) confirmed.add(c.index)
+    families.push({ key: key.slice(key.indexOf(':') + 1), kind: key.slice(0, key.indexOf(':')), members: group.length, unheard: unheard.length, confirmed: accepted ? ok.length : 0, accepted })
+    if (pattern) {
+      for (const [index, lead] of pattern.leads) {
+        const title = asTitle(lead)
+        const c = group.find((x) => x.index === index)
+        if (title && c && title.toLowerCase() !== String(c.title).toLowerCase() && !spokenTitles.has(index)) spokenTitles.set(index, title)
+      }
+    }
+  }
+  return { confirmed, families, spokenTitles: [...spokenTitles.entries()].sort((a, b) => a[0] - b[0]).map(([index, title]) => ({ index, title })) }
+}
+
+module.exports = {
+  UNSPOKEN_MIN_MEMBERS,
+  GAP_MIN_SEC,
+  GAP_MEDIAN_FRACTION,
+  GAP_MAX_DELTA_SEC,
+  GAP_MIN_SHARE,
+  titleFamily,
+  openingKey,
+  spokenPattern,
+  findUnspokenHeadings
+}

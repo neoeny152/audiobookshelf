@@ -5,6 +5,7 @@
 
 const crypto = require('crypto')
 const chapterbotSpeech = require('../chapterbotSpeech')
+const unspokenHeadings = require('./unspokenHeadings')
 
 /** Starts closer than this compare equal (Audible ms rounding, float noise) */
 const EQUAL_TOL_SEC = 0.001
@@ -514,16 +515,21 @@ function applyRetitle(snap, T) {
  * new title is what was heard, or front or back matter recognised from the speech; a renumbered chapter with no
  * heading heard, and a suggested title that was not applied ('title-unconfirmed'), still need a look.
  *
+ * Headings the narrator does not read: in a title family (or a run of starts with the same opening words) where most
+ * starts heard no heading, the unheard starts that consistently sit in the chapter gap count as confirmed by it
+ * (unspokenHeadings.findUnspokenHeadings; `headingsUnspoken` says how many). The headings read in their place are
+ * returned as `spokenTitles`, to offer, never applied.
+ *
  * @param {Object} params
  * @param {string} params.source - 'aligned' | 'near' | 'scanner'
  * @param {Object} params.snap - merged snap response (chapters with confidence, reason, speech)
  * @param {string[]} [params.extra] - more global blockers (e.g. 'user-edited')
- * @returns {{apply: boolean, blockers: string[], failing: {index: number, why: string[]}[]}}
+ * @returns {{apply: boolean, blockers: string[], failing: {index: number, why: string[]}[], headingsUnspoken: {confirmed: number, families: Object[]}|null, spokenTitles: {index: number, title: string}[]}}
  */
 function evaluatePolicy({ source, snap, extra = [] }) {
   const blockers = [...extra]
   if (source !== 'aligned' && source !== 'scanner') blockers.push(`source-${source}`)
-  if (!snap || !Array.isArray(snap.chapters)) return { apply: false, blockers: [...blockers, 'no-snap'], failing: [] }
+  if (!snap || !Array.isArray(snap.chapters)) return { apply: false, blockers: [...blockers, 'no-snap'], failing: [], headingsUnspoken: null, spokenTitles: [] }
   if (!snap.complete) blockers.push('snap-incomplete')
   if ((snap.stats?.failedSegments || 0) > 0) blockers.push('analysis-failed')
 
@@ -534,6 +540,10 @@ function evaluatePolicy({ source, snap, extra = [] }) {
   const titleFromSpeech = (c) => !!c.retitle?.confident && c.retitle.why !== 'renumbered'
   const titlesDiffer = !retitled && hasPlaceholderTitles(snap.chapters) && snap.chapters.filter((c) => c.index > 0 && headingAtStart(c)).length * 2 >= snap.chapters.length - 1
   if (titlesDiffer) blockers.push('titles-differ')
+  // a narrator who does not read the headings (or reads something else in their place): starts in the chapter gap
+  // are confirmed by it, see unspokenHeadings.findUnspokenHeadings
+  const unspoken = unspokenHeadings.findUnspokenHeadings(snap.chapters, { headingConfirmed: (c) => titleFromSpeech(c) || (titlesDiffer && headingAtStart(c)) })
+  const byGap = (c) => unspoken.confirmed.has(c.index)
 
   const failing = []
   for (const c of snap.chapters) {
@@ -547,14 +557,17 @@ function evaluatePolicy({ source, snap, extra = [] }) {
       else {
         if (s.late) why.push('late')
         if (s.early) why.push('early')
-        if (!(s.heading === true || s.expected === false || (titlesDiffer && headingAtStart(c)) || titleFromSpeech(c))) why.push('heading-not-heard')
+        if (!(s.heading === true || s.expected === false || (titlesDiffer && headingAtStart(c)) || titleFromSpeech(c) || byGap(c))) why.push('heading-not-heard')
       }
     }
-    if (c.speech && c.speech.heard && c.speech.heading === false && !titlesDiffer && !titleFromSpeech(c)) why.push('heard-other-heading')
+    if (c.speech && c.speech.heard && c.speech.heading === false && !titlesDiffer && !titleFromSpeech(c) && !byGap(c)) why.push('heard-other-heading')
     if (c.retitle && !c.retitle.confident) why.push('title-unconfirmed')
     if (why.length) failing.push({ index: c.index, why })
   }
-  return { apply: !blockers.length && !failing.length, blockers, failing }
+  const headingsUnspoken = unspoken.confirmed.size
+    ? { confirmed: unspoken.confirmed.size, families: unspoken.families.filter((f) => f.accepted).map((f) => ({ key: f.key, kind: f.kind, members: f.members, confirmed: f.confirmed })) }
+    : null
+  return { apply: !blockers.length && !failing.length, blockers, failing, headingsUnspoken, spokenTitles: unspoken.spokenTitles }
 }
 
 /**

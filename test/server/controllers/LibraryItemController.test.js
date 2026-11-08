@@ -536,6 +536,23 @@ describe('LibraryItemController', () => {
           [2, 'Chapter 2', true],
           [3, 'Chapter 3', true]
         ])
+        expect(retitle.unspoken).to.deep.equal({ confirmed: [], spokenTitles: [] })
+
+        // a narrator who never reads the headings: starts in the chapter gap are confirmed by it (with the snap's verdict)
+        const prose = (after) => ({ before: 'and it was over.', after, heading: false, late: false, early: false, heard: null, expected: true })
+        const quiet = [
+          { index: 0, title: 'Chapter 1', start: 0 },
+          { index: 1, title: 'Chapter 2', start: 500, pause: { start: 498, end: 502.2 }, confidence: 'high', delta: 0, speech: prose('When I wake up, I hear the hikers.') },
+          { index: 2, title: 'Chapter 3', start: 1500, pause: { start: 1498, end: 1502.5 }, confidence: 'high', delta: 0, speech: prose('When the sun drops below the ridge, I go to town.') },
+          { index: 3, title: 'Chapter 4', start: 2500, pause: { start: 2498, end: 2502.8 }, confidence: 'high', delta: -0.6, speech: prose('The first light means it is time to go.') }
+        ]
+        const uq = fakeResponse()
+        await LibraryItemController.retitleChapters.bind(apiRouter)({ user: user(), libraryItem, body: { chapters: quiet }, params: { id: libraryItem.id } }, uq)
+        expect(uq.json.firstCall.args[0]).to.deep.equal({ offset: null, rows: [], unspoken: { confirmed: [1, 2, 3], spokenTitles: [] } })
+        // without the snap's confidence (an older client) nothing is confirmed
+        const old = fakeResponse()
+        await LibraryItemController.retitleChapters.bind(apiRouter)({ user: user(), libraryItem, body: { chapters: quiet.map(({ confidence, ...c }) => c) }, params: { id: libraryItem.id } }, old)
+        expect(old.json.firstCall.args[0].unspoken.confirmed).to.deep.equal([])
 
         const bad = fakeResponse()
         await LibraryItemController.speechCheckChapters.bind(apiRouter)({ user: user(), libraryItem, body: { chapters: Array.from({ length: 16 }, (_, i) => ({ index: i + 1, start: i })) }, params: { id: libraryItem.id } }, bad)

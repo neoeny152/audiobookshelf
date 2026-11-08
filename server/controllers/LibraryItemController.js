@@ -15,6 +15,7 @@ const chapterbotClient = require('../utils/chapterbotClient')
 const chapterbotSpeech = require('../utils/chapterbotSpeech')
 const chapterSpeechCheck = require('../utils/chapterSpeechCheck')
 const chapterPlan = require('../utils/autoPipeline/chapterPlan')
+const unspokenHeadings = require('../utils/autoPipeline/unspokenHeadings')
 const readAlong = require('../utils/readAlong')
 const { reqSupportsWebp, clampPositiveInt } = require('../utils/index')
 const { ScanResult, AudioMimeType } = require('../utils/constants')
@@ -1058,8 +1059,11 @@ class LibraryItemController {
 
   /**
    * POST: /api/items/:id/chapters/retitle (fork, feature chapterSpeechCheck)
-   * { chapters: [{ index, title, start, speech? }] } (the whole list, in order) -> { offset, rows: [{index, from, to,
-   * confident, why}] }, offset null when the speech shows no title shift. See chapterPlan.retitleFromSpeech.
+   * { chapters: [{ index, title, start, speech?, pause?, confidence?, delta? }] } (the whole list, in order) -> { offset,
+   * rows: [{index, from, to, confident, why}], unspoken: { confirmed: [index], spokenTitles: [{index, title}] } },
+   * offset null when the speech shows no title shift (chapterPlan.retitleFromSpeech). `unspoken`: the starts confirmed by
+   * the chapter gap in a book whose narrator does not read the headings, and the headings read in their place
+   * (unspokenHeadings.findUnspokenHeadings; needs pause, confidence and delta from the snap).
    */
   async retitleChapters(req, res) {
     if (!req.user.canUpdate) return res.sendStatus(403)
@@ -1078,7 +1082,12 @@ class LibraryItemController {
       chapters.map((c) => ({ index: c.index, title: c.title, proposedStart: c.start, speech: c.speech })),
       T
     )
-    res.json(result || { offset: null, rows: [] })
+    const fromSpeech = new Set((result?.rows || []).filter((r) => r.confident && r.why !== 'renumbered').map((r) => r.index))
+    const unspoken = unspokenHeadings.findUnspokenHeadings(
+      chapters.map((c) => ({ index: c.index, title: c.title, speech: c.speech, pause: c.pause, confidence: c.confidence ?? undefined, delta: c.delta ?? 0 })),
+      { headingConfirmed: (c) => fromSpeech.has(c.index) }
+    )
+    res.json({ ...(result || { offset: null, rows: [] }), unspoken: { confirmed: [...unspoken.confirmed].sort((a, b) => a - b), spokenTitles: unspoken.spokenTitles } })
   }
 
   async snapMediaChapters(req, res) {

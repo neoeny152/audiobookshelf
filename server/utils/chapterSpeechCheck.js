@@ -102,7 +102,10 @@ function validateSpeechChapters(value, T, { max, withSpeech = false }) {
         after: text(s.after)
       }
     }
-    return { index, title, start, pause, speech }
+    // the snap's verdict, for the book-level rules over the whole list (chapterPlan.unspokenHeadings)
+    const confidence = ['high', 'medium', 'low', 'none'].includes(c.confidence) ? c.confidence : null
+    const delta = Number.isFinite(Number(c.delta)) && c.delta !== null && c.delta !== '' ? Math.max(-3600, Math.min(3600, Number(c.delta))) : null
+    return { index, title, start, pause, speech, confidence, delta }
   })
 }
 

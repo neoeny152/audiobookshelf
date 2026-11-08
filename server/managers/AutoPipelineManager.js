@@ -1584,7 +1584,11 @@ class AutoPipelineManager extends EventEmitter {
       const forReview = suggested ? plainChapters(suggested) : proposed
       const summary = chapterPlan.summarizeFailing(evaluation)
       const retitled = retitle ? { offset: retitle.offset, titles: retitle.rows.filter((r) => r.confident).length, suggested: retitle.rows.filter((r) => !r.confident).length } : null
-      const base = { ...keep, current: kind, source, diffSec: source.diffSec ?? null, count: proposed.length, failing: evaluation.failing, blockers: evaluation.blockers, ...(retitled ? { retitled } : {}) }
+      // headings the narrator does not read: how many starts the chapter gap confirmed, and the headings read in their
+      // place (offered in the chapter editor and the review, never applied)
+      const unspoken = evaluation.headingsUnspoken ? { ...evaluation.headingsUnspoken, spokenTitles: evaluation.spokenTitles.length } : null
+      const base = { ...keep, current: kind, source, diffSec: source.diffSec ?? null, count: proposed.length, failing: evaluation.failing, blockers: evaluation.blockers, ...(retitled ? { retitled } : {}), ...(unspoken ? { headingsUnspoken: unspoken } : {}) }
+      if (unspoken) this.log(state, 'chapters', `headings not read by the narrator: ${unspoken.confirmed} starts confirmed by the chapter gap (${unspoken.families.map((f) => `"${f.key}"`).join(', ')})${unspoken.spokenTitles ? `; ${unspoken.spokenTitles} spoken headings offered as titles` : ''}`)
       if (retitled) this.log(state, 'chapters', `titles from the speech: the list numbers are ${retitled.offset} ahead of the spoken ones; ${retitled.titles} titles changed, ${retitled.suggested} suggested for review`)
       this.log(state, 'chapters', `${evaluation.apply ? 'passes' : 'fails'} the apply policy (${merged.chapters.length} chapters, moved ${merged.stats?.moved ?? '?'}${summary ? `; ${summary}` : ''})`)
 
@@ -1608,7 +1612,7 @@ class AutoPipelineManager extends EventEmitter {
           }
         }
         check()
-        await this.store.saveProposal(libraryItem.id, { libraryItemId: libraryItem.id, createdAt: this.now(), dryRun: !!state.dryRun, fingerprint, source, diffSec: source.diffSec ?? null, snap: merged, failing: evaluation.failing, blockers: evaluation.blockers, proposedChapters: forReview, currentChapters: applied ? partial : current, ...(retitled ? { retitled } : {}) })
+        await this.store.saveProposal(libraryItem.id, { libraryItemId: libraryItem.id, createdAt: this.now(), dryRun: !!state.dryRun, fingerprint, source, diffSec: source.diffSec ?? null, snap: merged, failing: evaluation.failing, blockers: evaluation.blockers, proposedChapters: forReview, currentChapters: applied ? partial : current, ...(retitled ? { retitled } : {}), ...(evaluation.spokenTitles.length ? { spokenTitles: evaluation.spokenTitles } : {}) })
         await this.store.removeAnalysis(libraryItem.id).catch(() => {})
         if (!partial) {
           state.chapters = { ...base, result: 'needs-review', reason: summary }
