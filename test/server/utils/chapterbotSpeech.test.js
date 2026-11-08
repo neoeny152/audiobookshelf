@@ -20,6 +20,26 @@ describe('chapterbotSpeech', () => {
       expect(tokens("Don’t stop, Ana's")).to.deep.equal(['dont', 'stop', 'anas'])
       expect(tokens('')).to.deep.equal([])
     })
+
+    it('does not run number words together across clause punctuation (Yellowface "Twenty. Two days later")', () => {
+      expect(tokens('Twenty. Two days later')).to.deep.equal(['20', '2', 'days', 'later'])
+      expect(tokens('twenty two days later')).to.deep.equal(['22', 'days', 'later'])
+    })
+
+    it('normalises ordinals, ranges read out, abbreviated months and spelling variants', () => {
+      expect(tokens('June 2nd, 2012')).to.deep.equal(tokens('June 2, 2012'))
+      expect(tokens('Eleventh Avenue Freak-Out')).to.deep.equal(['11th', 'avenue', 'freak', 'out'])
+      expect(tokens('11th Avenue freakout')).to.deep.equal(['11th', 'avenue', 'freakout'])
+      expect(tokens('twenty-first')).to.deep.equal(['21th'])
+      expect(tokens('the twenty-first of May')).to.deep.equal(['the', '21', 'of', 'may'])
+      expect(tokens('1981 to 1982.')).to.deep.equal(tokens('1981-1982'))
+      expect(tokens('went to the store')).to.deep.equal(['went', 'to', 'the', 'store'])
+      expect(tokens('Dec. 25, 2012')).to.deep.equal(tokens('December 25th, 2012'))
+      expect(tokens('(cont. June 2, 2012')).to.deep.equal(tokens('Continuing June 2nd, 2012'))
+      expect(tokens('Prolog.')).to.deep.equal(['prologue'])
+      // a word made of roman numeral letters is not a number
+      expect(tokens('Civil Van Antwerp')).to.deep.equal(['civil', 'van', 'antwerp'])
+    })
   })
 
   describe('heardHeading', () => {
@@ -151,6 +171,40 @@ describe('chapterbotSpeech', () => {
       expect(tokenMatch('clares', 'claire')).to.equal(true)
       expect(tokenMatch('quaser', 'quasar')).to.equal(true)
       expect(tokenMatch('kwasar', 'quasar')).to.equal(false)
+    })
+
+    it('allows the singular of a plural title word only after the first title word (assessSpeech), never on its own', () => {
+      expect(tokenMatch('note', 'notes')).to.equal(false)
+      expect(tokenMatch('well', 'wells')).to.equal(false)
+      expect(tokenMatch('no', 'nos')).to.equal(false)
+    })
+
+    it('does not match by sound: a name Whisper hears as another spelling is left to a better transcript', () => {
+      const pairs = [
+        ['laura', 'lora'], // Home is Where the Bodies Are
+        ['emmy', 'emmie'], // Iona Iverson's Rules for Commuting
+        ['anne', 'ann'], // The Correspondent
+        ['moreno', 'marino'],
+        ['arrows', 'eros'], // Smoke Gets in Your Eyes
+        ['gusel', 'ghusl'],
+        ['school', 'skool'],
+        ['sibyl', 'sybil'], // The Correspondent
+        ['desi', 'dezi']
+      ]
+      for (const [heard, want] of pairs) expect(tokenMatch(heard, want), `${heard} / ${want}`).to.equal(false)
+    })
+
+    it('keeps names with other sounds apart', () => {
+      const pairs = [
+        ['player', 'claire'],
+        ['evan', 'eleven'],
+        ['haddick', 'hattie'],
+        ['laurentia', 'florencia'],
+        ['an', 'ann'],
+        ['ran', 'run'],
+        ['marina', 'moreno']
+      ]
+      for (const [heard, want] of pairs) expect(tokenMatch(heard, want), `${heard} / ${want}`).to.equal(false)
     })
   })
 
@@ -463,6 +517,212 @@ describe('chapterbotSpeech', () => {
         after: 'One. I have been called a thief.',
         expected: { heading: false, heard: 'Chapter 1' }
       },
+      // real lab cases (heading-matcher-too-strict): the narrator reads the heading, Whisper writes it another way
+      {
+        name: 'Home is Where the Bodies Are: a name mishear ("10. Laura" for "10: Lora") is not matched by sound',
+        title: '10: Lora',
+        before: '1999 and 15 year old me is on screen.',
+        after: '10. Laura. 1999. The camcorder sits heavily on my shoulder.',
+        expected: { heading: false, heard: 'Chapter 10' }
+      },
+      {
+        name: 'The Night We Lost Him: "Prolog" for Prologue',
+        title: 'Prologue',
+        before: 'carried you through this world. Jane Hirschfield.',
+        after: 'Prolog. He knew any biographer would decide that the story of his life could be summarized by this.',
+        expected: { heading: true, late: false, early: false, heard: 'Prologue' }
+      },
+      {
+        name: 'The Night We Lost Him: an ordinal and a compound ("11th Avenue freakout" for "13. Eleventh Avenue Freak-Out")',
+        title: '13. Eleventh Avenue Freak-Out',
+        before: 'Then you can go ahead and throw that ring of yours away.',
+        after: '11th Avenue freakout. On the way to the taxi line at JFK, my phone buzzes with an incoming call.',
+        expected: { heading: true }
+      },
+      {
+        name: 'The Bright Years: a range read out ("1981 to 1982")',
+        title: '1981-1982',
+        before: 'It would break us if he knew I already have one.',
+        after: '1981 to 1982. When I open my front door, Ryan has a chambre tie and a hairless',
+        expected: { heading: true }
+      },
+      {
+        name: 'The Bright Years: "Part Two: Jet" read without "Part"',
+        title: 'Part Two: Jet',
+        before: 'Her headphones are back over her ears.',
+        after: '2. Jet. 2001. Mosquitoes are eating through our DEET, and my sandal strap just broke.',
+        expected: { heading: true, late: false, early: false }
+      },
+      {
+        name: 'In the Dream House: title words run together ("Dreamhouse as pick a risk")',
+        title: 'Dream House as Picaresque',
+        before: 'No one would stop you.',
+        after: 'Dreamhouse as pick a risk.',
+        expected: { heading: true }
+      },
+      {
+        name: 'In the Dream House: the roman numeral title "I" read as "One"',
+        title: 'I',
+        before: 'measured the emptiness by its small sound.',
+        after: 'One. Aeros, limbs, slackener shakes me again.',
+        expected: { heading: true, heard: 'Chapter 1' }
+      },
+      {
+        name: 'Smoke Gets in Your Eyes: a name mishear ("Arrows and Thanatos" for "Eros and Thanatos") is another first word',
+        title: 'Eros and Thanatos',
+        before: "The Low Woman on Death's Totem Pole. Me.",
+        after: 'Arrows and Thanatos. The house I grew up in on Punele Place had a swimming pool',
+        expected: { heading: false }
+      },
+      {
+        name: 'Smoke Gets in Your Eyes: a word split by Whisper ("bubble-lating" for "Bubblating")',
+        title: 'Bubblating',
+        before: 'I had to figure out a way to be with him.',
+        after: 'bubble-lating. The day started innocently enough.',
+        expected: { heading: true }
+      },
+      {
+        name: 'Smoke Gets in Your Eyes: a name mishear ("Gusel" for "Ghusl") is not matched by sound',
+        title: 'Ghusl',
+        before: 'and ever so gradually starting to break clear of it.',
+        after: 'Gusel. The Buddha of Buddhism fame was born Siddhartha Gautama in what is now Nepal.',
+        expected: { heading: false }
+      },
+      {
+        name: 'Smoke Gets in Your Eyes: "Death School" for "Deth Skool" is not matched by sound (school / skool)',
+        title: 'Deth Skool',
+        before: "The only thing that's certain is that nothing ever is.",
+        after: 'Death School A week before I started classes at Cypress College of Mortuary Science',
+        expected: { heading: false }
+      },
+      {
+        name: 'First Lie Wins: "Luca Moreno" for "Lucca Marino"',
+        title: 'Lucca Marino: Ten Years Ago',
+        before: 'Her name is not Luca Moreno. Mine is.',
+        after: 'Luca Moreno, 10 years ago. I inch the window open slowly.',
+        expected: { heading: true }
+      },
+      {
+        name: 'First Lie Wins: "Chapter" garbled ("After 14. Present day.")',
+        title: 'Chapter 14: Present Day',
+        before: 'We walk hand in hand into the house.',
+        after: "After 14. Present day. I'm up earlier than usual for a Sunday morning.",
+        expected: { heading: true, late: false, early: false }
+      },
+      {
+        name: 'Black Ice: "Chapter" garbled before the number alone ("You After 30.")',
+        title: 'Chapter 30',
+        before: 'His eyes locked on mine, almost as smart.',
+        after: 'You After 30. Calvin brought me chicken broth and bread for dinner.',
+        expected: { heading: true }
+      },
+      {
+        name: 'a number running into the sentence is not the heading ("After 30 minutes")',
+        title: 'Chapter 30',
+        before: 'she said.',
+        after: 'After 30 minutes Calvin brought me chicken broth.',
+        expected: { heading: false }
+      },
+      {
+        name: 'First Lie Wins: most words of a longer title ("Alias, E.V. Porter, four months ago")',
+        title: 'Alias: Evie Porter: Four Months Ago',
+        before: 'But for one blessed week, there is quiet.',
+        after: "Alias, E.V. Porter, four months ago. It's Thursday, and Ryan Sumner is right on time.",
+        expected: { heading: true }
+      },
+      {
+        name: 'Keep Them Close: "Epilogue: Chapter 73: Allison" read without "Chapter"',
+        title: 'Epilogue: Chapter 73: Allison',
+        before: "and find my husband's killer. And you did. Thank you.",
+        after: 'Epilogue 73. Alison. The crowd is on its feet.',
+        expected: { heading: true, late: false, early: false, heard: 'Epilogue' }
+      },
+      {
+        name: 'The Correspondent: an e-mail heading read out ("2. Grandma Alice Livingston at Yahoo.com")',
+        title: 'TO: grandmaalicelivingston@yahoo.com',
+        before: "I haven't told Bruce or Fiona.",
+        after: '2. Grandma Alice Livingston at Yahoo.com From Sibyl Van Antwerp at AOL.com Date June 2nd',
+        expected: { heading: true, heard: 'Chapter 2' }
+      },
+      {
+        name: 'The Correspondent: an e-mail heading with a name mishear ("2. Civil Van Antwerp at AOL.com") is not heard',
+        title: 'TO: sybilvanantwerp@aol.com',
+        before: 'Do get back to me. Warm regards, sibil.',
+        after: '2. Civil Van Antwerp at AOL.com. From JamesW Landy at Gmail.com. Date January 18, 2013.',
+        expected: { heading: false }
+      },
+      {
+        name: 'The Correspondent: an e-mail address with digits read out in words',
+        title: 'TO: Mansourebas850@hotmail.com',
+        before: 'Still reading the Round House, Louise Erdrich. Sibyl.',
+        after: 'to Mansour E-Bass 850 at Hotmail.com from sibylvanantwerp at AOL.com date November 11th',
+        expected: { heading: true }
+      },
+      {
+        name: 'The Correspondent: a date with an ordinal and an abbreviated month',
+        title: '(cont. Dec. 25, 2014, previous pages UNSENT)',
+        before: 'How is Harry Landy doing?',
+        after: 'Continuing December 25th, 2014, previous pages, on-cent. Merry Christmas.',
+        expected: { heading: true }
+      },
+      {
+        name: 'The Correspondent: another date is another letter, even with most words heard',
+        title: 'June 2, 2012',
+        before: 'more of an inconvenience than anything else honestly.',
+        after: 'June 3rd, 2012. Dear Mr. Lubeck, thank you for the roses.',
+        expected: { heading: false }
+      },
+      {
+        name: 'The Correspondent: "Ms. Anne Patchett" for "Ms. Ann Patchett"',
+        title: 'Ms. Ann Patchett',
+        before: 'Regards, Sibyl Van Antwerp.',
+        after: 'Ms. Anne Patchett, care of Parnassus Books',
+        expected: { heading: true }
+      },
+      {
+        name: 'Yellowface: "Twenty. Two days later" is the heading "Twenty", not 22',
+        title: 'Twenty',
+        before: 'I just did not want to see you get hurt.',
+        after: "Twenty. Two days later, I'm back in D.C. without a single book idea",
+        expected: { heading: true, heard: 'Chapter 20' }
+      },
+      {
+        name: 'You Did Nothing Wrong: "a year ago" for "1 Year Ago"',
+        title: '1 Year Ago',
+        before: "is how the three of them won't survive each other.",
+        after: 'a year ago. She thinks nothing of him at first.',
+        expected: { heading: true }
+      },
+      {
+        name: 'a number title alone is never heard in "a" or "to"',
+        title: '2',
+        before: 'she said.',
+        after: 'I went to a party and danced.',
+        expected: { heading: false }
+      },
+      {
+        name: 'The Keyhole: the singular of a plural title',
+        title: "Author's Notes",
+        before: 'Narrated by John M. Day and Kate Clover',
+        after: "Author's note. This is a dark psychological thriller",
+        expected: { heading: true }
+      },
+      {
+        name: 'Piranesi: the rest of a split part has no heading read out',
+        title: 'Part 2: The Other, Continued',
+        before: 'And vice versa.',
+        after: 'Entry for the 15th day of the 6th month in the year the Albatross came to the southwestern halls.',
+        expected: { heading: false },
+        headingExpected: false
+      },
+      {
+        name: 'You Did Nothing Wrong: the publisher notice against AI training is back matter',
+        title: 'Additional Information',
+        before: '',
+        after: 'The publisher of this audiobook does not authorize the use or reproduction of any part of this audiobook in any manner for the purpose of training artificial intelligence',
+        expected: { heading: false },
+        headingExpected: false
+      },
       {
         name: 'nothing heard',
         title: 'Chapter 9',
@@ -501,9 +761,40 @@ describe('chapterbotSpeech', () => {
     })
 
     it('reports speech.expected = false only for front and back matter titles', () => {
-      const unspoken = ['Dedication', 'Epigraph', 'Foreword', 'Preface', 'Acknowledgments', 'Acknowledgements', 'Opening Credits', 'End Credits', 'Introduction', 'Copyright', 'About the Author', 'Also by Julie Clark', 'Praise for The Last Flight', '2. Dedication', 'CREDITS', '01 - Dedication', '1 Opening Credits', 'Track 02 - Credits', 'Forward', 'Contents', 'Bonus: Interview with Julia Whelan, Zac Chastain and John Green', 'Bonus Chapter', 'An Interview with the Author', 'A Conversation with Julie Clark', 'Bonus Material', 'Q&A with the Author', 'Author Interview']
+      const unspoken = [
+        'Epigraphs',
+        'Part 2: The Other, Continued',
+        'Part 6: Wave, Continued',
+        'Dedication',
+        'Epigraph',
+        'Foreword',
+        'Preface',
+        'Acknowledgments',
+        'Acknowledgements',
+        'Opening Credits',
+        'End Credits',
+        'Introduction',
+        'Copyright',
+        'About the Author',
+        'Also by Julie Clark',
+        'Praise for The Last Flight',
+        '2. Dedication',
+        'CREDITS',
+        '01 - Dedication',
+        '1 Opening Credits',
+        'Track 02 - Credits',
+        'Forward',
+        'Contents',
+        'Bonus: Interview with Julia Whelan, Zac Chastain and John Green',
+        'Bonus Chapter',
+        'An Interview with the Author',
+        'A Conversation with Julie Clark',
+        'Bonus Material',
+        'Q&A with the Author',
+        'Author Interview'
+      ]
       for (const title of unspoken) expect(isHeadingExpected(title), title).to.equal(false)
-      const spoken = ['Claire', 'Eva', 'Prologue', 'Epilogue', 'Chapter 1', 'Part 2', 'The End of the Affair', 'Credit Where Due', 'Ending', 'Forward March', 'Contents Under Pressure', 'Interview', 'The Interview', '1984', '', null]
+      const spoken = ['Claire', 'Eva', 'Prologue', 'Epilogue', 'Chapter 1', 'Part 2', 'The End of the Affair', 'Credit Where Due', 'Ending', 'Forward March', 'Contents Under Pressure', 'Interview', 'The Interview', '1984', '(cont. June 2, 2012, previous pages remaining UNSENT)', 'Continued', '', null]
       for (const title of spoken) expect(isHeadingExpected(title), String(title)).to.equal(true)
       expect(assessSpeech('Opening Credits', '', 'This is Macmillan Audio.').expected).to.equal(false)
       expect(assessSpeech('Claire', '', 'Clare.').expected).to.equal(true)
@@ -513,6 +804,166 @@ describe('chapterbotSpeech', () => {
       const speech = assessSpeech('Chapter 1', 'x '.repeat(2000), 'y '.repeat(2000))
       expect(speech.before.length).to.equal(1000)
       expect(speech.after.length).to.equal(1000)
+    })
+  })
+
+  describe('no false heading from looser matching (verifier review of fix/heading-matcher)', () => {
+    it('never hears a name in a common word of a near sound', () => {
+      const pairs = [
+        ['cat', 'kate'],
+        ['pet', 'pete'],
+        ['black', 'blake'],
+        ['hop', 'hope'],
+        ['rows', 'rose'],
+        ['pole', 'paul'],
+        ['poll', 'paul'],
+        ['pal', 'paul'],
+        ['grease', 'grace'],
+        ['wad', 'wade'],
+        ['sag', 'sage'],
+        ['jake', 'jack'],
+        ['clod', 'claude'],
+        ['mod', 'maud'],
+        ['thighs', 'this'],
+        ['god', 'good'],
+        ['meet', 'met'],
+        ['banned', 'band'],
+        ['ads', 'odds'],
+        ['amy', 'emmie'],
+        ['avenue', 'even'],
+        ['shouts', 'sheets'],
+        ['daniel', 'denial'],
+        // the verifiers' review of fix/heading-matcher (phonetic fuzz): [heard, title word]
+        ['cat', 'kate'],
+        ['black', 'blake'],
+        ['rows', 'rose'],
+        ['pole', 'paul'],
+        ['grease', 'grace'],
+        ['january', 'jane'],
+        ['july', 'julie'],
+        ['down', 'don'],
+        ['dawn', 'dan'],
+        ['jesus', 'jesse'],
+        ['garden', 'gordon'],
+        ['palace', 'police'],
+        ['morton', 'martin'],
+        ['pester', 'pastor']
+      ]
+      for (const [heard, want] of pairs) expect(tokenMatch(heard, want), `${heard} / ${want}`).to.equal(false)
+    })
+
+    it('never matches a month, full or shortened, with a name', () => {
+      for (const heard of ['January', 'Jan.', 'jan']) {
+        const [h] = tokens(heard)
+        expect(tokenMatch(h, tokens('Jane')[0]), heard).to.equal(false)
+      }
+      expect(tokenMatch(tokens('Julie')[0], tokens('July')[0])).to.equal(false)
+      // a month on either side, heard or in the title
+      for (const [heard, want] of [
+        ['july', 'julie'],
+        ['julie', 'july'],
+        ['august', 'augusta'],
+        ['augusta', 'august'],
+        ['june', 'juno'],
+        ['may', 'mae'],
+        ['mae', 'may'],
+        ['march', 'marcha']
+      ]) {
+        expect(tokenMatch(heard, want), `${heard} / ${want}`).to.equal(false)
+      }
+      // an abbreviated month is the month only next to a number: "Jan" the name is not heard in "January"
+      expect(tokens('Jan')).to.deep.equal(['jan'])
+      expect(tokens('Jan. 5, 2013')).to.deep.equal(['january', '5', '2013'])
+      expect(assessSpeech('Jan', 'she said.', 'January came, and with it the snow.').heading).to.equal(false)
+      expect(assessSpeech('Dec', 'she said.', 'December was cold that year.').heading).to.equal(false)
+      expect(tokens('Dec. 25')).to.deep.equal(tokens('December 25th'))
+    })
+
+    it('The Correspondent: "Dec. 25, 2012" is not heard in "December 25, 2013" (every number of the title)', () => {
+      const r = assessSpeech('Dec. 25, 2012', 'with love, Sibyl.', 'December 25, 2013. Give Ms. Van Antwerp. Merry Christmas! The lights in your windows always bring...')
+      expect(r.heading).to.equal(false)
+      expect(assessSpeech('Dec. 25, 2013', 'with love, Sibyl.', 'December 25th, 2013. Doom is Van Antwerp. Merry Christmas.').heading).to.equal(true)
+      // the year read at another place than the key: still has to be heard
+      expect(assessSpeech('Dec. 25, 2012', '', 'December 25. Merry Christmas! The lights in your windows').heading).to.equal(false)
+      // keyAtAll (stop words kept) checks the numbers too
+      expect(assessSpeech('1 Year Ago, 2019', '', 'a year ago, 2018. She thinks nothing of him').heading).to.equal(false)
+      expect(assessSpeech('1 Year Ago, 2019', '', 'a year ago, 2019. She thinks nothing of him').heading).to.equal(true)
+    })
+
+    it('"Chapter 3" is not heard in "At 3. She ran" (the word before the number is no garbled heading word)', () => {
+      expect(assessSpeech('Chapter 3', 'and then it was over.', 'At 3. She ran to the door and opened it.').heading).to.equal(false)
+      expect(assessSpeech('Chapter 30', 'and then it was over.', 'You After 30. Calvin brought me chicken broth.').heading).to.equal(true)
+      expect(assessSpeech('Part 3', 'and then it was over.', 'Art 3. The winter came.').heading).to.equal(true)
+    })
+
+    it('an ordinal is its cardinal only in a date ("First Day" is not heard in "One day")', () => {
+      const pairs = [
+        ['First Day', 'One day, she left the house.'],
+        ['Second Chances', 'Two chances were all she had.'],
+        ['Day One', 'Day first was hard.'],
+        ['The Fifth Season', '5 seasons of rain.'],
+        ['The Third Man', 'Three men walked in.']
+      ]
+      for (const [title, after] of pairs) expect(assessSpeech(title, 'and that was that.', after).heading, `${title} / ${after}`).to.equal(false)
+      expect(assessSpeech('Fourth of July', 'and that was that.', '4th of July. The fireworks started at nine.').heading).to.equal(true)
+      expect(assessSpeech('First Day', 'and that was that.', 'First day. She left the house early.').heading).to.equal(true)
+      // an ordinal number of a longer title has to be heard (two-thirds rule)
+      expect(assessSpeech('The Eleventh Avenue Freak-Out', '', 'Twelfth Avenue freak out. On the way to the taxi line').heading).to.equal(false)
+    })
+
+    it('an ordinal word right after the heading word is no chapter number ("Chapter Second thoughts")', () => {
+      expect(tokens('Chapter Second thoughts')).to.deep.equal(['chapter', 'second', 'thoughts'])
+      expect(assessSpeech('Chapter 2', 'and that was that.', 'Chapter Second thoughts are rarely good ones.').heading).to.equal(false)
+      expect(tokens('the second of June')).to.deep.equal(['the', '2', 'of', 'june'])
+    })
+
+    it('only a split section ("X, Continued", "X (cont.)") has no spoken heading, not a title ending in "Continued"', () => {
+      expect(isHeadingExpected('To Be Continued')).to.equal(true)
+      expect(isHeadingExpected('Continued')).to.equal(true)
+      expect(isHeadingExpected('Part 2: The Other, Continued')).to.equal(false)
+      expect(isHeadingExpected('Lucy (cont.)')).to.equal(false)
+      expect(isHeadingExpected('The Fall - Continued')).to.equal(false)
+    })
+
+    it('never hears a name title in an everyday word of a near sound (assessSpeech)', () => {
+      const pairs = [
+        ['Kate', 'The cat sat by the window all day.'],
+        ['Blake', 'Black coffee, no sugar, she said.'],
+        ['Rose', 'Rows of houses lined the street.'],
+        ['Paul', 'The pole leaned against the barn.'],
+        ['Grace', 'Grease covered the kitchen floor.'],
+        ['Jane', 'January was the coldest month.'],
+        ['Julie', 'July came with a heat wave.'],
+        ['Don', 'Down by the river we waited.'],
+        ['Dan', 'Dawn broke over the hills.'],
+        ['Jesse', 'Jesus, she said, what a mess.'],
+        ['Gordon', 'Garden work kept her busy.'],
+        ['Police', 'Palace guards stood at the gate.'],
+        ['Martin', 'Morton Street was empty at night.'],
+        ['Pastor', 'Pester him all you like.'],
+        ['Wells', 'Well, I suppose that settles it.'],
+        ['Banks', 'Bank holidays were always quiet.'],
+        ['Brooks', 'Brook water ran cold over the stones.']
+      ]
+      for (const [title, after] of pairs) expect(assessSpeech(title, 'and that was that.', after).heading, `${title} / ${after}`).to.equal(false)
+      // the same titles heard as themselves still count
+      expect(assessSpeech('Kate', 'and that was that.', 'Kate. The cat sat by the window.').heading).to.equal(true)
+      expect(assessSpeech('Wells', 'and that was that.', 'Wells. I suppose that settles it.').heading).to.equal(true)
+    })
+
+    it('a longer title with a word of another first letter in its place is another heading (two-thirds rule)', () => {
+      expect(assessSpeech('Sybil Van Antwerp', '', 'Rosalie Van Antwerp, 17 Farnie Road').heading).to.equal(false)
+      expect(assessSpeech('Sybil Van Antwerp', '', 'Sibyl Van Antwerp, 17 Farnie Road').heading).to.equal(true)
+      expect(assessSpeech('TO: jameswlandy@gmail.com', '', 'to MD Watts the fourth at gmail.com from sibylvanantwork at aol.com date August').heading).to.equal(false)
+      expect(assessSpeech('TO: MDWattsIV@gmail.com', '', 'to MD Watts the fourth at gmail.com from sibylvanantwork at aol.com date August').heading).to.equal(true)
+      expect(assessSpeech('TO: MDWattsIV@gmail.com', '', 'to James W. Landy at gmail.com from sibylvanantwerp at AOL.com date January 18').heading).to.equal(false)
+      expect(assessSpeech('TO: sybilvanantwerp@aol.com', '', 'From Sibyl Van Antwerp at AOL.com, to James W. Landy at gmail.com').heading).to.equal(false)
+      expect(assessSpeech('TO: sybilvanantwerp@aol.com', '', '2. Sibylvan Antwerp at AOL.com From Grandma Alice Livingston at Yahoo.com').heading).to.equal(true)
+    })
+
+    it('an accented letter does not split a name into a roman numeral ("Lübeck")', () => {
+      expect(tokens('Mr. Theodore N. Lübeck')).to.deep.equal(['mr', 'theodore', 'n', 'lubeck'])
+      expect(assessSpeech('Mr. Theodore N. Lübeck', 'Regards.', 'Mr. Theodore N. Lubec, 11 Farnie Road, Arnold Maryland').heading).to.equal(true)
     })
   })
 
