@@ -208,7 +208,7 @@ async function runSnap({ libraryItemId, timeline, T, chapters, itemChapters = []
       if (!proposal) continue
       if (verdict.speech !== undefined) proposal.speech = verdict.speech
       if (verdict.confidence !== undefined) proposal.confidence = chapterSnap.lowerConfidence(proposal.confidence, verdict.confidence)
-      if (Number.isFinite(verdict.start) && proposal.index > 0) located.push({ proposal, start: verdict.start, headingAt: Number.isFinite(verdict.headingAt) ? verdict.headingAt : verdict.start, predicted: verdict.predicted === true, near: verdict.predictedNear === true })
+      if (Number.isFinite(verdict.start) && proposal.index > 0) located.push({ proposal, start: verdict.start, headingAt: Number.isFinite(verdict.headingAt) ? verdict.headingAt : verdict.start, predicted: verdict.predicted === true, near: verdict.predictedNear === true, leadIn: verdict.leadIn === true })
     }
   }
   if (located.length) await placeLocated({ located, proposals, starts, timeline, T, options, detect, signal, deadlineMs: Math.max(5000, deadlineMs - (now() - startedAt)), pool, now })
@@ -298,7 +298,7 @@ async function placeLocated({ located, proposals, starts, timeline, T, options, 
     Logger.warn(`[ChapterSnap] Pause detection for located headings failed: ${error.message}`)
   }
 
-  for (const { proposal, start, headingAt, predicted, near } of located.sort((a, b) => a.proposal.index - b.proposal.index)) {
+  for (const { proposal, start, headingAt, predicted, near, leadIn } of located.sort((a, b) => a.proposal.index - b.proposal.index)) {
     let target = start
     let pause = null
     if (predicted) {
@@ -315,6 +315,9 @@ async function placeLocated({ located, proposals, starts, timeline, T, options, 
         continue
       }
     } else {
+      // a heading read after a spoken lead-in at the start of the file the start sits on: the file start is the chapter
+      // start (chapterSnap.fileLeadIn), the pause before the heading is not; the start, its reason and confidence stay
+      if (leadIn || chapterSnap.fileLeadIn(proposal, headingAt, timeline) !== null) continue
       const holding = pauses.find((p) => p.start - chapterSnap.SLACK <= headingAt && headingAt <= p.end && p.end - headingAt <= LOCATE_HOLDING_MAX && !p.endClipped)
       const candidates = pauses.filter((p) => p.end >= headingAt - LOCATE_PAUSE_BEFORE && p.end <= headingAt + LOCATE_PAUSE_AFTER && !p.endClipped)
       pause = holding || candidates[candidates.length - 1] || null
@@ -365,7 +368,7 @@ async function placeLocatedStarts({ chapters, verdicts, timeline, T, options, si
   for (const v of verdicts) {
     const proposal = proposals[v?.index]
     if (!proposal || proposal.index === 0 || !Number.isFinite(v.start)) continue
-    located.push({ proposal, start: v.start, headingAt: Number.isFinite(v.headingAt) ? v.headingAt : v.start, predicted: v.predicted === true, near: v.predictedNear === true })
+    located.push({ proposal, start: v.start, headingAt: Number.isFinite(v.headingAt) ? v.headingAt : v.start, predicted: v.predicted === true, near: v.predictedNear === true, leadIn: v.leadIn === true })
   }
   const changed = new Map()
   if (!located.length) return changed

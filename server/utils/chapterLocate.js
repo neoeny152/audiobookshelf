@@ -26,6 +26,7 @@
 const Logger = require('../Logger')
 const chapterbotClient = require('./chapterbotClient')
 const speech = require('./chapterbotSpeech')
+const chapterSnap = require('./chapterSnap')
 
 /** First window: this much before and after the predicted start (covers the 8 s / 10 s verify clips) */
 const FIRST_BEFORE = 20
@@ -392,21 +393,27 @@ function createLocator({ titles, skipReasons = new Set(), leadSec = 0.25, cacheK
 
         let start = p.proposedStart
         const verdict = { index: p.index }
+        // the heading read after a spoken lead-in at the start of the file the start sits on: the file start stays
+        // (chapterSnap.fileLeadIn), the heading confirms it
+        const leadInAt = hit ? chapterSnap.fileLeadIn(p, hit.start, timeline) : null
         if (hit) {
-          const found = startBefore(words, hit, leadSec)
+          const found = leadInAt !== null ? p.proposedStart : startBefore(words, hit, leadSec)
           anchors.set(Math.round(ref * 100) / 100, found)
           // chapterSnapRunner puts the start on the pause before the heading, and leaves it when it is already there
           verdict.start = found
           verdict.headingAt = hit.start
+          if (leadInAt !== null) verdict.leadIn = true
           if (Math.abs(found - p.proposedStart) > SAME_START_SEC) {
             start = found
             located++
           }
         }
         // the plain verdict, heard at the (possibly located) start; a found heading word always opens the after-clip
-        const clips = clipsAround(words, hit ? Math.min(start, hit.start - 2 * WORD_END_SLACK) : start)
+        const clips = clipsAround(words, hit ? Math.min(leadInAt !== null ? hit.start : start, hit.start - 2 * WORD_END_SLACK) : start)
         const sp = speech.assessSpeech(title, clips.before, clips.after)
         if (start !== p.proposedStart) sp.located = true
+        // how long the lead-in before the heading runs (the speech was heard at the heading, not at the start)
+        if (leadInAt !== null) sp.leadIn = Math.round((hit.start - p.proposedStart) * 10) / 10
         verdict.speech = sp
         if (sp.late || sp.early) verdict.confidence = 'low'
         verdicts.push(verdict)

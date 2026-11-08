@@ -885,6 +885,42 @@ function moveOffExpected(proposal) {
   return Math.min(Math.abs(delta), Math.abs(delta - proposal.expectedDelta))
 }
 
+/** A file's spoken lead-in before its heading ("Listen for the Lie podcast with Ben Owens.") is at most this long */
+const FILE_LEAD_IN_MAX = 30
+
+/**
+ * The file start a chapter start sits on when its heading is read a little later in the same file, after a spoken
+ * lead-in (a series or podcast tagline, a "Previously on", a dedication read before the heading). The file boundary is
+ * the stronger anchor: the start stays on it and the heading found after it confirms it, rather than moving the start
+ * onto the pause before the heading (which would hand the lead-in to the chapter before).
+ *
+ * Only where two independent sources agree on the boundary: the start is on the file start (a file-start snap, within
+ * SLACK of it, or in a pause across it) and the source list puts the chapter there too (its start within FILE_START_MAX
+ * of the boundary). A book split into files at arbitrary points has no chapter start at a file start in its source
+ * list, so the first words of such a file (the end of the chapter before) never count as a lead-in.
+ *
+ * @param {{proposedStart: number, originalStart: number, referenceStart?: number, reason?: string, pause?: {start: number, end: number}|null}} proposal
+ * @param {number} headingAt - book time of the heading word
+ * @param {TimelineTrack[]} timeline
+ * @returns {number|null} the file start (book time), or null
+ */
+function fileLeadIn(proposal, headingAt, timeline) {
+  if (!proposal || !Number.isFinite(headingAt) || !Array.isArray(timeline)) return null
+  const ref = Number.isFinite(proposal.referenceStart) ? proposal.referenceStart : proposal.originalStart
+  for (const track of timeline) {
+    const b = track.offset
+    if (!(b > 0)) continue
+    // the heading is read after the file start, in the same file, within the lead-in
+    if (!(headingAt > b && headingAt - b <= FILE_LEAD_IN_MAX && headingAt < b + track.duration)) continue
+    const p = proposal.pause
+    const onBoundary = proposal.reason === REASONS.FILE_START || Math.abs(proposal.proposedStart - b) <= SLACK || (!!p && p.start - SLACK <= b && b <= p.end + SLACK && Math.abs(proposal.proposedStart - b) <= FILE_START_MAX)
+    if (!onBoundary) continue
+    if (!Number.isFinite(ref) || Math.abs(ref - b) > FILE_START_MAX + EPS) continue
+    return b
+  }
+  return null
+}
+
 /**
  * @param {SnapProposal} proposal - after the order pass (and driftExpectations)
  * @returns {'high'|'medium'|'low'|'none'}
@@ -1074,6 +1110,8 @@ module.exports = {
   driftLine,
   driftExpectations,
   moveOffExpected,
+  FILE_LEAD_IN_MAX,
+  fileLeadIn,
   confidenceFor,
   lowerConfidence,
   resolveTitle,

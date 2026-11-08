@@ -532,6 +532,110 @@ describe('chapterLocate', () => {
       expect(changed.get(1)).to.include({ proposedStart: 1039.75, reason: 'inside-pause', confidence: 'high' })
     })
 
+    describe('a file that opens with a spoken lead-in before its heading (Listen for the Lie)', () => {
+      // one file per chapter; each episode file opens with "Listen for the Lie podcast with Ben Owens." and reads its
+      // title about 8 s in, after a 2 s pause: the file start is the chapter start, not the pause before the title
+      const files = chapterSnap.buildTimeline([300, 300, 300].map((duration, k) => ({ duration, metadata: { path: `/books/l/${k + 1}.mp3` } })))
+      const leadTitles = ['Episode One', "Maya's Interview Unedited Segment", 'Final Episode']
+      const leadIn = 'Listen for the Lie podcast with Ben Owens.'.split(' ')
+      const words = []
+      for (let t = 0; t < 900; t++) if (!(t % 300 === 299 || (t > 0 && t % 300 < 12))) words.push([t, t + 0.6, 'filler'])
+      for (const b of [300, 600]) {
+        leadIn.forEach((w, k) => words.push([b + 1 + k * 0.6, b + 1.5 + k * 0.6, w]))
+        const title = leadTitles[b / 300].split(' ')
+        title.forEach((w, k) => words.push([b + 7.9 + k * 0.5, b + 8.3 + k * 0.5, k === title.length - 1 ? `${w}.` : w]))
+      }
+      words.sort((a, b) => a[0] - b[0])
+      // the silence across each file joint, and the pause between the lead-in and the title
+      const leadPauses = [300, 600].flatMap((b) => [
+        [b - 1.2, b + 0.3],
+        [b + 5.6, b + 7.8]
+      ])
+      const leadDetect = async ({ startSec, durationSec }) => {
+        const lines = []
+        for (const [s, e] of leadPauses) {
+          const ls = s - startSec
+          const le = e - startSec
+          if (le <= 0 || ls >= durationSec) continue
+          lines.push(`[silencedetect @ 0x1] silence_start: ${Math.max(0, ls).toFixed(4)}`)
+          lines.push(`[silencedetect @ 0x1] silence_end: ${Math.min(durationSec, le).toFixed(4)} | silence_duration: ${(Math.min(durationSec, le) - Math.max(0, ls)).toFixed(4)}`)
+        }
+        return { lines }
+      }
+      // detect runs per file: map the book-time pauses onto the file's own clock
+      const detectPerFile = async ({ path, startSec, durationSec, ...rest }) => {
+        const track = files.find((t) => t.path === path)
+        return leadDetect({ startSec: (track ? track.offset : 0) + startSec, durationSec, ...rest })
+      }
+
+      it('keeps the start on the file start and confirms it with the heading heard after the lead-in', async () => {
+        const client = fakeClient(words)
+        const result = await chapterSnapRunner.runSnap({
+          libraryItemId: 'li-lead',
+          timeline: files,
+          T: 900,
+          chapters: [0, 300, 600].map((start, id) => ({ id, title: leadTitles[id], start })),
+          options: { ...chapterSnap.DEFAULT_OPTIONS, verify: true },
+          detect: detectPerFile,
+          verifiers: [createLocator({ titles: leadTitles, client })]
+        })
+        for (const i of [1, 2]) {
+          const c = result.chapters[i]
+          expect(Math.abs(c.proposedStart - i * 300), `chapter ${i} at ${c.proposedStart}`).to.be.at.most(chapterSnap.SLACK)
+          expect(c.reason).to.not.equal('heading-located')
+          expect(c.confidence).to.equal('high')
+          expect(c.speech).to.include({ heading: true, leadIn: 7.9 })
+        }
+      })
+
+      it('placeLocatedStarts (the auto pipeline) leaves a start on its file start when the heading follows a lead-in', async () => {
+        // the numbers of Listen for the Lie, chapter 49: file 49 starts at 19705.454, the title is heard at 19713.6
+        const timeline2 = chapterSnap.buildTimeline([19705.454, 400, 400].map((duration, k) => ({ duration, metadata: { path: `/books/l/${k}.mp3` } })))
+        const b = 19705.454
+        const chapters = [
+          { index: 0, originalStart: 0, proposedStart: 0, reason: 'first-chapter', confidence: 'high', pause: null, speech: null },
+          { index: 1, originalStart: b, proposedStart: 19705.43, reason: 'inside-pause', confidence: 'high', pause: { start: 19704.9, end: 19705.68, crossesFileBoundary: true }, speech: { heading: true, leadIn: 8.1 } },
+          { index: 2, originalStart: b + 400, proposedStart: b + 400, reason: 'inside-pause', confidence: 'high', pause: { start: b + 399.6, end: b + 400.2 }, speech: null }
+        ]
+        const pauseAt = async ({ path, startSec, durationSec }) => {
+          const track = timeline2.find((t) => t.path === path)
+          const s = 19711.2 - (track ? track.offset : 0) - startSec
+          if (s < 0 || s >= durationSec) return { lines: [] }
+          return { lines: [`[silencedetect @ 0x1] silence_start: ${s.toFixed(4)}`, `[silencedetect @ 0x1] silence_end: ${(s + 2.2).toFixed(4)} | silence_duration: 2.2000`] }
+        }
+        // with the locator's leadIn flag, and without it (placeLocated checks the file boundary itself)
+        for (const verdict of [
+          { index: 1, start: 19705.43, headingAt: 19713.6, leadIn: true },
+          { index: 1, start: 19713.35, headingAt: 19713.6 }
+        ]) {
+          const changed = await chapterSnapRunner.placeLocatedStarts({ chapters, verdicts: [verdict], timeline: timeline2, T: b + 800, options: chapterSnap.DEFAULT_OPTIONS, detect: pauseAt })
+          expect(changed.size, JSON.stringify(verdict)).to.equal(0)
+        }
+        // a start the source list puts at the heading (a book split into files anywhere) still moves onto that pause
+        const elsewhere = chapters.map((c) => ({ ...c }))
+        elsewhere[1].originalStart = 19713.3
+        const changed = await chapterSnapRunner.placeLocatedStarts({ chapters: elsewhere, verdicts: [{ index: 1, start: 19713.35, headingAt: 19713.6 }], timeline: timeline2, T: b + 800, options: chapterSnap.DEFAULT_OPTIONS, detect: pauseAt })
+        expect(changed.get(1)).to.include({ proposedStart: 19713.15, reason: 'heading-located' })
+      })
+
+      it('fileLeadIn: the file start and the source list both at the boundary, the heading later in the same file', () => {
+        const b = 300
+        const onIt = { proposedStart: 300.05, originalStart: 300, reason: 'inside-pause', pause: { start: 298.8, end: 300.3 } }
+        expect(chapterSnap.fileLeadIn(onIt, 307.9, files)).to.equal(b)
+        expect(chapterSnap.fileLeadIn({ ...onIt, reason: 'file-start', proposedStart: 300, originalStart: 302 }, 307.9, files)).to.equal(b)
+        // the heading too far into the file, in the next file, or before the boundary
+        expect(chapterSnap.fileLeadIn(onIt, 300 + chapterSnap.FILE_LEAD_IN_MAX + 1, files)).to.equal(null)
+        expect(chapterSnap.fileLeadIn({ ...onIt, proposedStart: 599.9, originalStart: 599.9, pause: null }, 605, files)).to.equal(600)
+        expect(chapterSnap.fileLeadIn(onIt, 299.5, files)).to.equal(null)
+        // the source list puts the chapter elsewhere (files split at arbitrary points)
+        expect(chapterSnap.fileLeadIn({ ...onIt, originalStart: 307.6 }, 307.9, files)).to.equal(null)
+        // the start is not on the file start
+        expect(chapterSnap.fileLeadIn({ ...onIt, proposedStart: 307.6, pause: { start: 305.6, end: 307.8 } }, 307.9, files)).to.equal(null)
+        // a single-file book has no file start to keep
+        expect(chapterSnap.fileLeadIn({ proposedStart: 1000, originalStart: 1000 }, 1008, timeline)).to.equal(null)
+      })
+    })
+
     it('does not move a located start past a neighbour', async () => {
       // chapter 2's heading is heard before chapter 1's located start
       const client = fakeClient(

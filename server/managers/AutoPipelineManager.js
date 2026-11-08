@@ -1424,7 +1424,7 @@ class AutoPipelineManager extends EventEmitter {
         const entry = speech[String(v.index)]
         if (!entry) return
         entry.locate = { speech: v.speech ?? null, confidence: v.confidence ?? null }
-        if (Number.isFinite(v.start)) Object.assign(entry.locate, { start: v.start, headingAt: Number.isFinite(v.headingAt) ? v.headingAt : v.start, ...(v.predicted ? { predicted: true } : {}), ...(v.predictedNear ? { predictedNear: true } : {}) })
+        if (Number.isFinite(v.start)) Object.assign(entry.locate, { start: v.start, headingAt: Number.isFinite(v.headingAt) ? v.headingAt : v.start, ...(v.predicted ? { predicted: true } : {}), ...(v.predictedNear ? { predictedNear: true } : {}), ...(v.leadIn ? { leadIn: true } : {}) })
       },
       timeline,
       onChunk,
@@ -1509,7 +1509,7 @@ class AutoPipelineManager extends EventEmitter {
     const found = (loc) => !!loc && Number.isFinite(loc.start) && !loc.predicted
     const verdicts = Object.entries(speech)
       .filter(([, v]) => v?.locate && Number.isFinite(v.locate.start))
-      .map(([index, v]) => ({ index: Number(index), start: v.locate.start, headingAt: v.locate.headingAt, predicted: !!v.locate.predicted, predictedNear: !!v.locate.predictedNear }))
+      .map(([index, v]) => ({ index: Number(index), start: v.locate.start, headingAt: v.locate.headingAt, predicted: !!v.locate.predicted, predictedNear: !!v.locate.predictedNear, leadIn: !!v.locate.leadIn }))
     const useLocate = (index) => {
       const v = speech[index]
       if (v.plain) return
