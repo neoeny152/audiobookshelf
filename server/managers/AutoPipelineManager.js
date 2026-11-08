@@ -1464,15 +1464,15 @@ class AutoPipelineManager extends EventEmitter {
 
   /**
    * A start the plain check did not confirm: its heading not heard (where one is expected), heard LATE or EARLY, or a
-   * confidence below high. A start where another chapter's heading is heard is a chapter start (the titles are off,
-   * see chapterPlan.retitleFromSpeech), so it is not searched.
+   * confidence below high. A start where another chapter's number is heard ("Chapter 86" at "Chapter 88") is a chapter
+   * start whose titles are off (chapterPlan.retitleFromSpeech), so it is not searched.
    */
   needsLocate(c, entry) {
     if (!entry || c.index === 0 || c.proposedStart < 1 || chapterSnap.SKIP_REASONS.has(c.reason)) return false
     const s = entry.speech
     if (!s) return false
     if (s.late || s.early) return true
-    if (s.heard && s.heading !== true) return false
+    if (s.heard && s.heading !== true && chapterLocate.headingShift(c.title, s.heard) !== null) return false
     const confidence = entry.confidence ? chapterSnap.lowerConfidence(c.confidence, entry.confidence) : c.confidence
     return confidence !== 'high' || (s.heading !== true && s.expected !== false)
   }

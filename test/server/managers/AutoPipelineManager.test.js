@@ -982,6 +982,20 @@ describe('AutoPipelineManager', () => {
         ).to.match(/4 starts put on the pause before their heading/)
       })
 
+      it('searches the starts the plain check did not confirm, except where another chapter number is heard', () => {
+        const c = (title, confidence = 'high') => ({ index: 3, title, proposedStart: 500, reason: 'inside-pause', confidence })
+        const v = (speech, confidence = null) => ({ speech: { expected: true, late: false, early: false, heard: null, heading: false, ...speech }, confidence })
+        expect(manager.needsLocate(c('Chapter 3'), v({ heading: true, heard: 'Chapter 3' }))).to.equal(false)
+        expect(manager.needsLocate(c('Chapter 3', 'medium'), v({ heading: true, heard: 'Chapter 3' }))).to.equal(true)
+        expect(manager.needsLocate(c('Orbit 6'), v({}))).to.equal(true)
+        expect(manager.needsLocate(c('Chapter 3'), v({ heading: true, late: true }))).to.equal(true)
+        expect(manager.needsLocate(c('End Credits'), v({ expected: false }))).to.equal(false)
+        // Peck & Peck: the list is two ahead of the spoken numbers (retitled from the speech)
+        expect(manager.needsLocate(c('Chapter 88'), v({ heard: 'Chapter 86' }))).to.equal(false)
+        // Red Rising Part IV: Whisper made "Chapter 1" of the music after the file joint
+        expect(manager.needsLocate(c('Part IV Reaper'), v({ heard: 'Chapter 1' }))).to.equal(true)
+      })
+
       it('a restart between chunks keeps the located verdicts; the placement runs once every chunk is in', async () => {
         speechClient.transcribe = sinon.spy(async ({ ranges }) => {
           const words = bookWords()

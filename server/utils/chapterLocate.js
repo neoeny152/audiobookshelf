@@ -446,6 +446,7 @@ module.exports = {
   findHeadings,
   startBefore,
   mergeWords,
+  headingShift,
   createLocator,
   /** for tests */
   _anchorCache: anchorCache
