@@ -4,7 +4,7 @@ const sinon = require('sinon')
 const Logger = require('../../../server/Logger')
 const chapterSnap = require('../../../server/utils/chapterSnap')
 const chapterSnapRunner = require('../../../server/utils/chapterSnapRunner')
-const { LADDER, LADDER_GIVE_UP, timedTokens, searchKey, findHeadings, startBefore, mergeWords, createLocator, _anchorCache } = require('../../../server/utils/chapterLocate')
+const { LADDER, LADDER_GIVE_UP, timedTokens, searchKey, tailKey, headingJustBefore, findHeadings, startBefore, mergeWords, createLocator, _anchorCache } = require('../../../server/utils/chapterLocate')
 
 /** Words for a book where chapter k's heading is spoken at headings[k]: filler every second, the heading two words */
 function bookWords(headings) {
@@ -658,6 +658,86 @@ describe('chapterLocate', () => {
       expect(result.chapters[1]).to.include({ reason: 'heading-located', proposedStart: 1039.825 })
       expect(result.chapters[2]).to.include({ reason: 'no-pause-in-window', proposedStart: 1060 })
       expect(result.chapters[2].speech.located).to.equal(false)
+    })
+  })
+  describe('a heading read right before the start (the list puts the start in the gap after it)', () => {
+    const proposals = (list) => Object.freeze(list.map(([index, start]) => Object.freeze({ index, originalStart: start, proposedStart: start, reason: 'inside-pause', confidence: 'high', pause: null })))
+    const longTimeline = chapterSnap.buildTimeline([{ duration: 20000, metadata: { path: '/books/b/book.mp3' } }])
+    // Bury Our Bones in the Midnight Soil: "Alice: Died 2019" is read, then "One." (the "Chapter 1" after it), then the
+    // chapter gap the Audible start sits in; the plain check heard "Alice. Died. 2019. 1." before the start and nothing after it
+    const bury = [
+      [8330.2, 8330.8, 'does'],
+      [8330.8, 8331.0, 'not'],
+      [8331.0, 8331.3, 'even'],
+      [8331.3, 8331.6, 'notice.'],
+      [8335.5, 8335.9, 'Alice.'],
+      [8336.3, 8336.7, 'Died.'],
+      [8337.0, 8337.8, '2019.'],
+      [8339.4, 8339.8, 'One.'],
+      [8342.4, 8342.7, 'When'],
+      [8342.7, 8343.0, 'Alice'],
+      [8343.0, 8343.4, 'wakes'],
+      [8343.4, 8343.6, 'the'],
+      [8343.6, 8343.9, 'day'],
+      [8343.9, 8344.2, 'after']
+    ]
+    // My Husband: "...my only witness. Thursday." then the gap; the day is the section's title
+    const myHusband = [
+      [8936.6, 8937.0, 'night,'],
+      [8937.0, 8937.3, 'my'],
+      [8937.3, 8937.6, 'only'],
+      [8937.6, 8938.2, 'witness.'],
+      [8939.0, 8939.7, 'Thursday.'],
+      [8944.0, 8944.3, 'My'],
+      [8944.3, 8944.8, 'husband'],
+      [8944.8, 8945.1, 'woke'],
+      [8945.1, 8945.3, 'me']
+    ]
+
+    it('tailKey: the number of a "Chapter N" or "Part N" title, a bare number, a one word title; nothing else', () => {
+      expect(tailKey('Chapter 1')).to.deep.equal({ key: ['1'], exactFirst: true, isolated: true })
+      expect(tailKey('Part Two')).to.deep.equal({ key: ['2'], exactFirst: true, isolated: true })
+      expect(tailKey('2012')).to.deep.equal({ key: ['2012'], exactFirst: true, isolated: true })
+      expect(tailKey('Thursday')).to.deep.equal({ key: ['thursday'], exactFirst: true, isolated: true })
+      expect(tailKey('Chapter 44: Jane')).to.equal(null)
+      expect(tailKey('The Evening of the Feast')).to.equal(null)
+      expect(tailKey('Acknowledgments')).to.equal(null)
+    })
+
+    it('headingJustBefore: only the last word said before the start, said alone', () => {
+      expect(headingJustBefore(bury, tailKey('Chapter 1'), 8340.751)).to.include({ start: 8339.4 })
+      expect(headingJustBefore(myHusband, tailKey('Thursday'), 8940.809)).to.include({ start: 8939 })
+      // not the last word before the start: the prose after it is
+      expect(headingJustBefore(bury, tailKey('Chapter 1'), 8344.3)).to.equal(null)
+      // another number
+      expect(headingJustBefore(bury, tailKey('Chapter 2'), 8340.751)).to.equal(null)
+      // run into the word before it ("on Thursday."): a word of the prose, not a heading
+      const prose = myHusband.map((w) => (w[2] === 'Thursday.' ? [8938.3, 8939.0, 'Thursday.'] : w))
+      expect(headingJustBefore(prose, tailKey('Thursday'), 8940.809)).to.equal(null)
+    })
+
+    it('moves the start to just before the heading, which then opens the chapter (Bury Our Bones "Chapter 1")', async () => {
+      const client = fakeClient(bury)
+      const { verdicts } = await createLocator({ titles: ['Alice: Died 2019', 'Chapter 1'], client }).verify({ proposals: proposals([[1, 8340.751]]), timeline: longTimeline, signal: null })
+      expect(verdicts[0].start).to.be.closeTo(8339.15, 1e-9)
+      expect(verdicts[0].headingAt).to.equal(8339.4)
+      expect(verdicts[0].speech).to.include({ heading: true, located: true, late: false })
+      // the first window had it: no wider search
+      expect(client.transcribe.callCount).to.equal(1)
+    })
+
+    it('a one word title (My Husband "Thursday")', async () => {
+      const client = fakeClient(myHusband)
+      const { verdicts } = await createLocator({ titles: ['Wednesday', 'Thursday'], client }).verify({ proposals: proposals([[1, 8940.809]]), timeline: longTimeline, signal: null })
+      expect(verdicts[0].start).to.be.closeTo(8938.75, 1e-9)
+      expect(verdicts[0].speech).to.include({ heading: true, located: true })
+    })
+
+    it('leaves a start whose heading is heard right after it', async () => {
+      const words = [...bury.filter((w) => w[2] !== 'One.'), [8342.0, 8342.3, 'One.']]
+      const { verdicts } = await createLocator({ titles: ['Alice: Died 2019', 'Chapter 1'], client: fakeClient(words) }).verify({ proposals: proposals([[1, 8341.8]]), timeline: longTimeline, signal: null })
+      expect(verdicts[0]).to.not.have.property('start')
+      expect(verdicts[0].speech).to.include({ heading: true })
     })
   })
 })

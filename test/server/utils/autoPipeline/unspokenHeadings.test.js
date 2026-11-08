@@ -220,5 +220,95 @@ describe('unspokenHeadings', () => {
       expect(result.apply).to.equal(false)
       expect(result.blockers).to.deep.equal(['source-near'])
     })
+    describe('the source list off by the same amount at every start (familyOffset)', () => {
+      // All the Light We Cannot See: Audible "Chapter N", every start 1.9 s into the speech after a ~5.1 s chapter gap;
+      // the snap moves most of them -2.13 s onto the gap (heading-lookback), the rest already sat in it (inside-pause).
+      // The narrator reads the book's own section names ("The Girl", "Bombs away") and never "Chapter N"
+      const allTheLight = () => [
+        ch(0, 'Opening Credits', null, ''),
+        ch(1, 'Chapter 1', 3.174, 'At dusk they pour from the sky. They blow across the ramparts.'),
+        ch(2, 'Chapter 2', 5.208, 'They crossed the channel at midnight. There are twelve and they are named.'),
+        ch(3, 'Chapter 3', 5.212, 'The Girl In a corner of the city, inside a tall narrow house.', { reason: 'heading-lookback', delta: -2.141 }),
+        ch(4, 'Chapter 4', 5.146, 'The Boy Five Streets to the North A white-haired 18-year-old German.', { reason: 'heading-lookback', delta: -2.133 }),
+        ch(5, 'Chapter 5', 5.202, 'Sammalo. Up and down the lanes, the last unevacuated towns people wake.'),
+        ch(6, 'Chapter 6', 5.18, 'Number 4. Roo Vobarell Marie Lour Le Blanc stands alone in her bedroom.', { reason: 'heading-lookback', delta: -2.143 }),
+        ch(7, 'Chapter 7', 5.121, 'Cellar Beneath the lobby of the Hotel of Bees, a cellar.', { reason: 'heading-lookback', delta: -2.133 }),
+        ch(8, 'Chapter 8', 5.141, 'Bombs away. 17. 18. 19. 20.', { reason: 'heading-lookback', delta: -2.116 }),
+        ch(9, 'Chapter 9', 5.22, 'Silverine Werner Fenig grows up 300 miles northeast of Paris.', { reason: 'heading-lookback', delta: -2.136 })
+      ]
+
+      it('All the Light We Cannot See: the moves are the list offset, the starts sit in the chapter gap: confirmed', () => {
+        expect(uh.familyOffset(allTheLight().slice(1))).to.be.closeTo(-2.1345, 1e-9)
+        const result = plan.evaluatePolicy({ source: 'aligned', snap: snapOf(allTheLight()) })
+        expect(result.failing).to.deep.equal([])
+        expect(result.headingsUnspoken.confirmed).to.equal(9)
+        const { families } = uh.findUnspokenHeadings(allTheLight())
+        expect(families.find((f) => f.key === 'chapter #')).to.include({ accepted: true, confirmed: 9, offset: -2.134 })
+      })
+
+      it('moves that scatter are the list being off at those starts, not an offset: not confirmed', () => {
+        const chapters = allTheLight()
+        const scatter = [-2.141, 3.2, -4.6, 2.9, -2.5, 4.1]
+        ;[3, 4, 6, 7, 8, 9].forEach((i, k) => (chapters[i].delta = scatter[k]))
+        expect(uh.familyOffset(chapters.slice(1))).to.equal(null)
+        const result = plan.evaluatePolicy({ source: 'aligned', snap: snapOf(chapters) })
+        expect(result.headingsUnspoken).to.equal(null)
+        expect(result.failing.map((f) => f.index)).to.deep.equal([1, 2, 3, 4, 5, 6, 7, 8, 9])
+      })
+
+      it('a start moved away from the offset is measured from it: not confirmed, the others are', () => {
+        const chapters = allTheLight()
+        chapters[8].delta = -6.2
+        const result = plan.evaluatePolicy({ source: 'aligned', snap: snapOf(chapters) })
+        expect(result.failing).to.deep.equal([{ index: 8, why: ['heading-not-heard'] }])
+      })
+
+      it('too few moved starts give no offset', () => {
+        expect(uh.familyOffset([{ delta: -2.1 }, { delta: -2.1 }, { delta: -2.1 }, { delta: 0 }])).to.equal(null)
+      })
+
+      it('the drift the snap measured (expectedDelta) explains a move as well', () => {
+        const chapters = openThroat()
+        chapters[1] = { ...chapters[1], reason: 'nearest-longest-pause', delta: -6.4, expectedDelta: -6.1 }
+        expect(plan.evaluatePolicy({ source: 'aligned', snap: snapOf(chapters) }).failing).to.deep.equal([])
+      })
+    })
+
+    describe('a title without a number that comes back (sameTitleKey)', () => {
+      // A Magic Deep and Drowning: "Interstitial" bestiary entries between the chapters, never announced
+      const magicDeep = () => [
+        ch(0, 'Opening Credits', null, ''),
+        ch(1, 'Chapter 1', 3.6, 'Chapter 1. The river ran high that spring.', { speech: { heading: true, heard: 'Chapter 1' } }),
+        ch(2, 'Interstitial', 3.597, 'The vita-huvers are the souls of women who were wronged by their men.', { delta: -0.327 }),
+        ch(3, 'Chapter 2', 3.61, 'Chapter 2. Fana woke before the bells.', { speech: { heading: true, heard: 'Chapter 2' } }),
+        ch(4, 'Interstitial', 3.617, 'are water creatures that will lure a grown man or woman into the water.', { delta: -0.483 }),
+        ch(5, 'Chapter 3', 3.62, 'Chapter 3. The road north was empty.', { speech: { heading: true, heard: 'Chapter 3' } }),
+        ch(6, 'Interstitial', 3.624, 'Though the most common of the old ones, elves are seldom seen.', { reason: 'nearest-longest-pause', delta: -0.82, expectedDelta: -0.852 }),
+        ch(7, 'Chapter 4', 3.63, 'Chapter 4. Nith said nothing.', { speech: { heading: true, heard: 'Chapter 4' } }),
+        ch(8, 'Interstitial', 3.614, 'Moss maidens are tree spirits that protect the woods.', { reason: 'nearest-longest-pause', delta: -0.916, expectedDelta: -0.885 })
+      ]
+
+      it('A Magic Deep and Drowning: the "Interstitial" sections are a family; their starts in the chapter gap are confirmed', () => {
+        expect(uh.sameTitleKey('Interstitial')).to.equal('interstitial')
+        expect(uh.sameTitleKey('Chapter 4')).to.equal(null)
+        const result = plan.evaluatePolicy({ source: 'aligned', snap: snapOf(magicDeep()) })
+        expect(result.failing).to.deep.equal([])
+        expect(result.headingsUnspoken).to.deep.equal({ confirmed: 4, families: [{ key: 'interstitial', kind: 'same', members: 4, confirmed: 4 }] })
+      })
+
+      it('a title that comes back only twice is no family', () => {
+        const chapters = magicDeep().slice(0, 5)
+        const result = plan.evaluatePolicy({ source: 'aligned', snap: snapOf(chapters) })
+        expect(result.failing.map((f) => f.index)).to.deep.equal([2, 4])
+      })
+
+      it('what is heard in place of a name that comes back is not offered as a title (Iona: "Emmy." for "Emmie")', () => {
+        const chapters = [ch(0, 'Opening Credits', null, '')]
+        for (let i = 1; i <= 4; i++) chapters.push(ch(i, 'Emmie', 4.1, `Emmy. The ${i} train was late again.`))
+        const result = plan.evaluatePolicy({ source: 'aligned', snap: snapOf(chapters) })
+        expect(result.failing).to.deep.equal([])
+        expect(result.spokenTitles).to.deep.equal([])
+      })
+    })
   })
 })

@@ -9,15 +9,21 @@
  * long silence the producer puts between chapters, but no heading can ever be heard, so every chapter was flagged.
  *
  * Book-level rule. Chapters are grouped into families: numbered titles with the same words ("Chapter #", "Part #",
- * "Episode # pt #", "Interlude #"), and starts whose speech opens with the same words (a jingle). A family is unspoken
+ * "Episode # pt #", "Interlude #"), a title without a number that comes back (A Magic Deep and Drowning's eight
+ * "Interstitial" sections between the chapters), and starts whose speech opens with the same words (a jingle). A family is unspoken
  * when it has at least UNSPOKEN_MIN_MEMBERS starts that expect a heading and fewer than half of them heard it (a start
  * flagged LATE or EARLY counts as heard: the narrator reads headings, the start is off). In an unspoken family a start
  * whose heading was not heard is confirmed by the chapter gap when
- * - its snap confidence is high, it moved at most GAP_MAX_DELTA_SEC, and it is neither LATE nor EARLY
+ * - its snap confidence is high, it moved at most GAP_MAX_DELTA_SEC, and it is neither LATE nor EARLY. The move is
+ *   measured against the source list's own offset when the family's list is off by the same amount at its starts
+ *   (familyOffset: All the Light We Cannot See's Audible starts sit 1.9 s into the speech after each chapter gap, so the
+ *   snap moves most of them by -2.13 s onto the gap), or against the drift the snap measured there (expectedDelta), as
+ *   the snap's own confidence does
  * - it sits in a pause of at least GAP_MIN_SEC and at least GAP_MEDIAN_FRACTION of the family's median start pause
  *   (the first chapter after the opening credits only needs GAP_MIN_SEC: that gap is the credits' own)
  * - no other heading was heard there (unless it is the family's spoken pattern, see spokenPattern), and the title is
- *   not the last thing said before it (then the start is after its own heading)
+ *   not the last thing said before it (then the start is after its own heading; the speech check's heading search moves
+ *   such a start to just before it, chapterLocate.headingJustBefore)
  * and at least GAP_MIN_SHARE of the family's unheard starts are confirmed that way. A family where the unheard starts
  * do not consistently sit in the chapter gap confirms none of them: those are the books whose list is off.
  *
@@ -39,6 +45,9 @@ const OPENING_WORDS = 3
 const PATTERN_MIN_SHARE = 0.6
 /** ...a lead of at most this many words */
 const PATTERN_MAX_LEAD = 3
+/** familyOffset: at least this many moved starts, and GAP_MIN_SHARE of them within OFFSET_TOL_SEC of their median */
+const OFFSET_MIN_MOVED = 4
+const OFFSET_TOL_SEC = 0.75
 const PATTERN_STOP = new Set(['the', 'a', 'an', 'of', 'and', 'i', 'to', 'in', 'it', 'is', 'was', 'he', 'she', 'we', 'you', 'they', 'my', 'his', 'her'])
 
 /**
@@ -59,6 +68,43 @@ function titleFamily(title) {
     out.push(v)
   }
   return out.includes('#') ? out.join(' ') : null
+}
+
+/**
+ * The family of a title without a number that comes back: its words ("Interstitial" -> "interstitial"); null for a
+ * title with a number (titleFamily) or without words. Only used for titles at least UNSPOKEN_MIN_MEMBERS starts share.
+ *
+ * @param {string} title
+ * @returns {string|null}
+ */
+function sameTitleKey(title) {
+  const t = chapterbotSpeech.tokens(String(title || ''))
+  return t.length && !t.some((w) => /^\d+$/.test(w)) ? t.join(' ') : null
+}
+
+/**
+ * The offset of a source list that is off by the same amount at every start: the median move of the starts the snap
+ * moved, when there are at least OFFSET_MIN_MOVED of them and GAP_MIN_SHARE of them lie within OFFSET_TOL_SEC of it;
+ * null otherwise (moves here and there are the list's errors at those starts, not an offset).
+ *
+ * @param {{delta?: number}[]} chapters
+ * @returns {number|null}
+ */
+function familyOffset(chapters) {
+  const moved = chapters.map((c) => Number(c.delta)).filter((d) => Number.isFinite(d) && Math.abs(d) > 0.05)
+  if (moved.length < OFFSET_MIN_MOVED) return null
+  const m = median(moved)
+  const close = moved.filter((d) => Math.abs(d - m) <= OFFSET_TOL_SEC).length
+  return close >= GAP_MIN_SHARE * moved.length ? m : null
+}
+
+/** How far the snap moved a start: against the list's offset or the measured drift when either explains the move */
+function moveOff(c, offset) {
+  const d = Number(c.delta) || 0
+  let off = Math.abs(d)
+  if (offset != null) off = Math.min(off, Math.abs(d - offset))
+  if (Number.isFinite(c.expectedDelta)) off = Math.min(off, Math.abs(d - c.expectedDelta))
+  return off
 }
 
 function plainWords(text) {
@@ -168,7 +214,7 @@ function asTitle(lead) {
  * Starts confirmed by the chapter gap in books (or title families) whose headings are not read, and the headings the
  * narrator reads in their place.
  *
- * @param {{index: number, title: string, confidence?: string, delta?: number, pause?: {duration?: number, start?: number, end?: number}|null, speech?: Object|null}[]} chapters
+ * @param {{index: number, title: string, confidence?: string, delta?: number, expectedDelta?: number, pause?: {duration?: number, start?: number, end?: number}|null, speech?: Object|null}[]} chapters
  *   snap chapters with speech verdicts, in order
  * @param {{headingConfirmed?: (c: Object) => boolean}} [opts] - whether a chapter counts as heard besides
  *   speech.heading (titles taken from the speech)
@@ -194,9 +240,18 @@ function findUnspokenHeadings(chapters, { headingConfirmed = () => false } = {})
     if (!groups.has(key)) groups.set(key, [])
     groups.get(key).push(c)
   }
+  const sameCount = new Map()
+  for (const c of members) {
+    const k = titleFamily(c.title) ? null : sameTitleKey(c.title)
+    if (k) sameCount.set(k, (sameCount.get(k) || 0) + 1)
+  }
   for (const c of members) {
     const fam = titleFamily(c.title)
     if (fam) add(`title:${fam}`, c)
+    else {
+      const k = sameTitleKey(c.title)
+      if (k && sameCount.get(k) >= UNSPOKEN_MIN_MEMBERS) add(`same:${k}`, c)
+    }
   }
   // recurring openings among the starts that heard nothing
   const openings = new Map()
@@ -218,10 +273,11 @@ function findUnspokenHeadings(chapters, { headingConfirmed = () => false } = {})
     const pattern = spokenPattern(unheard.map((c) => ({ index: c.index, after: c.speech.after })))
     const gapMedian = median(group.filter((c) => !afterFrontMatter(c)).map(pauseOf))
     const minGap = Math.max(GAP_MIN_SEC, GAP_MEDIAN_FRACTION * (gapMedian ?? 0))
+    const offset = familyOffset(group)
     const gapOk = (c) => {
       const s = c.speech
       if (s.late || s.early || c.confidence !== 'high') return false
-      if (Math.abs(Number(c.delta) || 0) > GAP_MAX_DELTA_SEC) return false
+      if (moveOff(c, offset) > GAP_MAX_DELTA_SEC) return false
       const d = pauseOf(c)
       // the gap after the opening credits is the credits' own, not the chapter gap: only the floor applies there
       if (!Number.isFinite(d) || d < (afterFrontMatter(c) ? GAP_MIN_SEC : minGap)) return false
@@ -232,8 +288,10 @@ function findUnspokenHeadings(chapters, { headingConfirmed = () => false } = {})
     const ok = unheard.filter(gapOk)
     const accepted = ok.length > 0 && ok.length >= GAP_MIN_SHARE * unheard.length
     if (accepted) for (const c of ok) confirmed.add(c.index)
-    families.push({ key: key.slice(key.indexOf(':') + 1), kind: key.slice(0, key.indexOf(':')), members: group.length, unheard: unheard.length, confirmed: accepted ? ok.length : 0, accepted })
-    if (pattern) {
+    const kind = key.slice(0, key.indexOf(':'))
+    families.push({ key: key.slice(key.indexOf(':') + 1), kind, members: group.length, unheard: unheard.length, confirmed: accepted ? ok.length : 0, accepted, ...(offset != null ? { offset: Math.round(offset * 1000) / 1000 } : {}) })
+    // a title that comes back is its own heading: what is heard in its place is a mishearing of it ("Emmy" for "Emmie")
+    if (pattern && kind !== 'same') {
       for (const [index, lead] of pattern.leads) {
         const title = asTitle(lead)
         const c = group.find((x) => x.index === index)
@@ -251,6 +309,8 @@ module.exports = {
   GAP_MAX_DELTA_SEC,
   GAP_MIN_SHARE,
   titleFamily,
+  sameTitleKey,
+  familyOffset,
   openingKey,
   spokenPattern,
   findUnspokenHeadings

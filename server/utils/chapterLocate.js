@@ -15,6 +15,13 @@
  * verdict from the same transcript. A found heading moves the start to `leadSec` before the heading word (or half
  * the gap to the previous word when that is shorter); chapterSnapRunner then puts it on the pause before the word.
  *
+ * A heading read right before the start: the list puts some starts in the gap after their heading, when the narrator
+ * reads it and then pauses ("...my only witness. Thursday." then the chapter gap; "Alice. Died 2019. One." after the
+ * part name). The heading word (the chapter's number for "Chapter 12" or "Part 2", the title of a one word title, a bare
+ * number) is found there when it is the last thing said before the start, said alone after a pause (tailKey,
+ * headingJustBefore); the start moves to just before it. Only in the first window, and never where the plain check
+ * already heard the heading at the start.
+ *
  * A chapter whose heading is not found (not read out, or Whisper missed its words) is predicted from the headings
  * found around it (their offsets interpolated by reference time): when that prediction is more than PREDICT_MIN_MOVE
  * from where it was proposed, the verdict carries `start` with `predicted: true`, and chapterSnapRunner moves it onto
@@ -121,6 +128,38 @@ function searchKey(title) {
   if (all.length === 1 && /^\d+$/.test(all[0])) return { key: all, exactFirst: true, isolated: true }
   if (all.length < 2) return null
   return { key: all.slice(0, 3), exactFirst: false }
+}
+
+/**
+ * The heading word looked for right before a start (headingJustBefore): the number of "Chapter 12" / "Part Two" / "12",
+ * or the word of a one word title ("Thursday", "Interstitial"); null for anything else (longer titles have searchKey).
+ *
+ * @param {string} title
+ * @returns {{key: string[], exactFirst: boolean, isolated: boolean}|null}
+ */
+function tailKey(title) {
+  if (!speech.isHeadingExpected(title)) return null
+  const all = speech.tokens(String(title || '').replace(/^\s*\d+\.\s*/, ''))
+  if (all.length === 2 && /^(chapter|part)$/.test(all[0]) && /^\d+$/.test(all[1])) return { key: [all[1]], exactFirst: true, isolated: true }
+  if (all.length === 1) return { key: all, exactFirst: true, isolated: true }
+  return null
+}
+
+/**
+ * The heading read right before a start: a tailKey word that is the last word said before the start (nothing else is
+ * said between its end and the start), alone between pauses (findHeadings isolated), within FIRST_BEFORE of it.
+ *
+ * @param {[number, number, string][]} words
+ * @param {{key: string[], exactFirst: boolean, isolated: boolean}} key
+ * @param {number} start
+ * @returns {{start: number, word: number}|null}
+ */
+function headingJustBefore(words, key, start) {
+  const toks = timedTokens(words)
+  const lastBefore = toks.filter((t) => t.end <= start + WORD_END_SLACK).pop()
+  if (!lastBefore) return null
+  const hit = findHeadings(toks, key).find((h) => h.word === lastBefore.word)
+  return hit && start - hit.start <= FIRST_BEFORE ? hit : null
 }
 
 /**
@@ -328,6 +367,11 @@ function createLocator({ titles, skipReasons = new Set(), leadSec = 0.25, cacheK
         let settled = false
         try {
           mergeWords(words, await transcribe(firstFrom, firstTo))
+          if (!search) {
+            const tail = tailKey(title)
+            const atStart = tail ? clipsAround(words, p.proposedStart) : null
+            if (tail && !speech.assessSpeech(title, atStart.before, atStart.after).heading) hit = headingJustBefore(words, tail, p.proposedStart)
+          }
           if (search) {
             const pick = (ws, lo, hi) => {
               const hits = findHeadings(timedTokens(ws), search).filter((h) => h.start >= lo && h.start <= hi)
@@ -335,6 +379,7 @@ function createLocator({ titles, skipReasons = new Set(), leadSec = 0.25, cacheK
               return hits[0] || null
             }
             hit = pick(words, firstFrom, firstTo)
+            const tail = hit ? null : tailKey(title)
             // the first window already shows a heading right at the proposed start (a bare "12." for "Chapter 12", a
             // composite heading, or another chapter's): the start is a chapter start, wider windows find nothing better
             // (they cost a 2 and a 6 minute transcription per chapter)
@@ -345,6 +390,8 @@ function createLocator({ titles, skipReasons = new Set(), leadSec = 0.25, cacheK
             const shift = plainAtStart && !plainAtStart.late && !plainAtStart.early ? headingShift(title, plainAtStart.heard) : null
             settled = !!plainAtStart && !plainAtStart.late && !plainAtStart.early && (plainAtStart.heading || (shift !== null && shift === lastShift))
             lastShift = shift
+            // the heading read right before the start, then the gap the start sits in
+            if (!hit && tail && !plainAtStart?.heading) hit = headingJustBefore(words, tail, p.proposedStart)
             // a book whose wider searches keep finding nothing does not read its headings: stop paying for them
             const ladderOff = !!ladder && ladder.hits === 0 && ladder.misses >= LADDER_GIVE_UP
             let laddered = false
@@ -464,6 +511,8 @@ module.exports = {
   PREDICT_MIN_MOVE,
   timedTokens,
   searchKey,
+  tailKey,
+  headingJustBefore,
   findHeadings,
   startBefore,
   mergeWords,
