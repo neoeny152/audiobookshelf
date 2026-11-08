@@ -68,6 +68,7 @@ describe('chapterLocate', () => {
       expect(searchKey('Opening Credits')).to.equal(null)
       expect(searchKey('Chapter')).to.equal(null)
       expect(searchKey('Helldiver')).to.equal(null)
+      expect(searchKey('One')).to.deep.equal({ key: ['1'], exactFirst: true, isolated: true })
     })
 
     it('finds "chapter 1" but not inside "chapter 12"', () => {
@@ -78,6 +79,34 @@ describe('chapterLocate', () => {
         [9.4, 9.8, 'one']
       ])
       expect(findHeadings(toks, searchKey('Chapter 1')).map((h) => h.start)).to.deep.equal([9])
+    })
+
+    it('finds a bare number heading only where it is read out alone (Nothing To See Here "One")', () => {
+      const toks = timedTokens([
+        [20, 20.4, 'You'],
+        [32.19, 32.5, '1'],
+        [35.09, 35.5, 'In'],
+        [36.11, 36.33, 'of'],
+        [36.33, 37.1, '1995,'],
+        [37.21, 37.6, 'just'],
+        [46.71, 47.07, 'four'],
+        [47.07, 47.19, 'or'],
+        [47.19, 47.39, 'five'],
+        [47.39, 47.6, 'one'],
+        [47.61, 47.8, 'year']
+      ])
+      expect(findHeadings(toks, searchKey('One')).map((h) => h.start)).to.deep.equal([32.19])
+      expect(findHeadings(toks, searchKey('Five')).map((h) => h.start)).to.deep.equal([])
+      // the window's edge: no neighbour, not counted
+      expect(
+        findHeadings(
+          timedTokens([
+            [32.19, 32.5, 'One.'],
+            [35, 35.4, 'In']
+          ]),
+          searchKey('One')
+        )
+      ).to.deep.equal([])
     })
 
     it('starts leadSec before the heading, or halfway into a short gap', () => {

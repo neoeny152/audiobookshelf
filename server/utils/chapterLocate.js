@@ -9,8 +9,9 @@
  * so a reference list that drifts by minutes still lands in the first, small window. Anchors are kept per book for an
  * hour (ANCHOR_TTL_MS), so the next speech batch of the same book starts from them.
  *
- * Only titles whose words would be read out are searched: a heading title ("Chapter 12", "Part II", "Prologue") or a
- * named title of at least two words, and never front or back matter (isHeadingExpected). Anything else gets the plain
+ * Only titles whose words would be read out are searched: a heading title ("Chapter 12", "Part II", "Prologue"), a bare
+ * number ("One", read out alone between pauses) or a named title of at least two words, and never front or back matter
+ * (isHeadingExpected). Anything else gets the plain
  * verdict from the same transcript. A found heading moves the start to `leadSec` before the heading word (or half
  * the gap to the previous word when that is shorter); chapterSnapRunner then puts it on the pause before the word.
  *
@@ -29,6 +30,8 @@ const speech = require('./chapterbotSpeech')
 /** First window: this much before and after the predicted start (covers the 8 s / 10 s verify clips) */
 const FIRST_BEFORE = 20
 const FIRST_AFTER = 15
+/** A bare number heading is found only with at least this much silence on both sides */
+const ISOLATED_GAP_SEC = 0.4
 /** Wider windows (seconds each side) tried in turn when the heading is not in the first one */
 const LADDER = [60, 180]
 /** Budget estimate per request: fixed cost plus per second of audio (base.en on the test box: ~30x real time) */
@@ -111,6 +114,8 @@ function searchKey(title) {
     if ((all[0] === 'chapter' || all[0] === 'part') && all.length < 2) return null
     return { key: all.slice(0, 2), exactFirst: true }
   }
+  // a bare number ("One", "12"): read out alone, so it only counts where it stands alone between pauses
+  if (all.length === 1 && /^\d+$/.test(all[0])) return { key: all, exactFirst: true, isolated: true }
   if (all.length < 2) return null
   return { key: all.slice(0, 3), exactFirst: false }
 }
@@ -118,16 +123,28 @@ function searchKey(title) {
 /**
  * Times of the heading in the transcript: each place where the key words follow one another.
  *
+ * An `isolated` key (a bare number heading) is only found where nothing is said within ISOLATED_GAP_SEC before or
+ * after it: a number in the prose ("I'd turned 28,", "four or five times") runs on into the next word.
+ *
  * @param {ReturnType<typeof timedTokens>} toks
- * @param {{key: string[], exactFirst: boolean}} search
+ * @param {{key: string[], exactFirst: boolean, isolated?: boolean}} search
  * @returns {{start: number, word: number}[]}
  */
-function findHeadings(toks, { key, exactFirst }) {
+function findHeadings(toks, { key, exactFirst, isolated = false }) {
   const hits = []
   for (let i = 0; i + key.length <= toks.length; i++) {
     // numbers match exactly (tokenMatch), so "chapter 1" is not found in "chapter 12"
     const ok = key.every((t, k) => (k === 0 && exactFirst ? toks[i].tok === t : speech.tokenMatch(toks[i + k].tok, t)))
-    if (ok) hits.push({ start: toks[i].start, word: toks[i].word })
+    if (!ok) continue
+    if (isolated) {
+      const last = toks[i + key.length - 1]
+      const prev = i > 0 ? toks[i - 1] : null
+      const next = i + key.length < toks.length ? toks[i + key.length] : null
+      // the window's first or last word has no known neighbour: not alone for sure
+      if (!prev || !next) continue
+      if (toks[i].start - prev.end < ISOLATED_GAP_SEC || next.start - last.end < ISOLATED_GAP_SEC) continue
+    }
+    hits.push({ start: toks[i].start, word: toks[i].word })
   }
   return hits
 }
