@@ -10,6 +10,7 @@ const TaskManager = require('./TaskManager')
 const ChapterbotEpubManager = require('./ChapterbotEpubManager')
 const chapterbotClient = require('../utils/chapterbotClient')
 const chapterbotSpeech = require('../utils/chapterbotSpeech')
+const chapterLocate = require('../utils/chapterLocate')
 const chapterSpeechCheck = require('../utils/chapterSpeechCheck')
 const chapterSnap = require('../utils/chapterSnap')
 const chapterSnapRunner = require('../utils/chapterSnapRunner')
@@ -1385,11 +1386,19 @@ class AutoPipelineManager extends EventEmitter {
    * is not a failure: the rest goes into the next chunk, until every start is checked. Only a chunk that checks nothing
    * (chapterbot busy, failing or unreachable) stops the run; the step then retries with a backoff.
    *
+   * With a sidecar that transcribes (/v1/transcribe), each chunk runs the heading search of the chapter editor
+   * (chapterLocate.createLocator, as POST /chapters/snap does): a heading spoken a few seconds (or minutes) away from the
+   * proposed start is found, and the verdict keeps where (`start`, `headingAt`); a start whose heading is not heard is
+   * predicted from the headings found around it (`predicted`). The headings found by the chunks before are the
+   * locator's anchors (seedAnchors), so a list that drifts is followed across chunks and restarts. placeLocated moves
+   * the starts once every chunk is in. A sidecar without /v1/transcribe gets the plain speech check.
+   *
    * @returns {Promise<{busy: boolean, unchecked: number[], warnings: string[], progress: boolean}>}
    */
   async runSpeechCheck({ snap, timeline, speech, onChunk, check = () => {}, signal = null }) {
     const wanted = snap.chapters.filter((c) => c.index > 0 && c.proposedStart >= 1 && !chapterSnap.SKIP_REASONS.has(c.reason) && !(String(c.index) in speech))
     const titles = snap.chapters.map((c) => c.title)
+    const locate = typeof this.speechClient.transcribe === 'function'
     const warnings = []
     let busy = false
     let progress = false
@@ -1397,22 +1406,22 @@ class AutoPipelineManager extends EventEmitter {
     while (pending.length) {
       check()
       const chunk = pending.slice(0, SPEECH_CHUNK)
-      const verifier = chapterbotSpeech.createVerifier({
-        titles,
-        skipReasons: chapterSnap.SKIP_REASONS,
-        client: this.speechClient,
-        now: this.now,
-        deadlineMs: this.timing.speechChunkDeadlineMs,
-        maxStarts: SPEECH_CHUNK,
-        batchSize: SPEECH_CHUNK
-      })
+      const common = { titles, skipReasons: chapterSnap.SKIP_REASONS, client: this.speechClient, now: this.now, deadlineMs: this.timing.speechChunkDeadlineMs, maxStarts: SPEECH_CHUNK }
+      const plain = chapterbotSpeech.createVerifier({ ...common, batchSize: SPEECH_CHUNK })
+      const verifier = locate ? chapterLocate.createLocator({ ...common, leadSec: chapterSnap.DEFAULT_OPTIONS.leadSec, fallback: plain, seedAnchors: this.locatedAnchors(snap, speech) }) : plain
       const proposals = chunk.map((c) => Object.freeze({ index: c.index, originalStart: c.originalStart, proposedStart: c.proposedStart, reason: c.reason, confidence: c.confidence, pause: c.pause }))
       const outcome = (await verifier.verify({ proposals, timeline, signal })) || {}
       check()
       const verdicts = Array.isArray(outcome) ? outcome : outcome.verdicts || []
       const chunkWarnings = Array.isArray(outcome.warnings) ? outcome.warnings : []
       warnings.push(...chunkWarnings)
-      for (const v of verdicts) if (v && Number.isInteger(v.index)) speech[String(v.index)] = { speech: v.speech ?? null, confidence: v.confidence ?? null }
+      for (const v of verdicts) {
+        if (!v || !Number.isInteger(v.index)) continue
+        const entry = { speech: v.speech ?? null, confidence: v.confidence ?? null }
+        // a located heading (or a start predicted from the headings around it): placed after the last chunk
+        if (Number.isFinite(v.start)) Object.assign(entry, { start: v.start, headingAt: Number.isFinite(v.headingAt) ? v.headingAt : v.start, ...(v.predicted ? { predicted: true } : {}), ...(v.predictedNear ? { predictedNear: true } : {}) })
+        speech[String(v.index)] = entry
+      }
       if (onChunk) await onChunk()
       const left = pending.filter((c) => !(String(c.index) in speech))
       if (left.length === pending.length) {
@@ -1429,6 +1438,46 @@ class AutoPipelineManager extends EventEmitter {
   }
 
   /**
+   * Headings the speech check found (not predicted ones): the locator's anchors, keyed on the source list's start
+   *
+   * @returns {{ref: number, found: number}[]}
+   */
+  locatedAnchors(snap, speech) {
+    const anchors = []
+    for (const c of snap.chapters) {
+      const v = speech[String(c.index)]
+      if (v && Number.isFinite(v.start) && !v.predicted) anchors.push({ ref: c.originalStart, found: v.start })
+    }
+    return anchors
+  }
+
+  /**
+   * Located headings onto their pauses (chapterSnapRunner.placeLocatedStarts), once every chapter is speech checked:
+   * index -> the start, reason, confidence and pause it gets (mergeSpeech applies them).
+   *
+   * @returns {Promise<Object<string, {proposedStart: number, reason: string, confidence: string, pause: Object|null}>>}
+   */
+  async placeLocated({ snap, speech, timeline, T, signal = null }) {
+    const verdicts = Object.entries(speech)
+      .filter(([, v]) => v && Number.isFinite(v.start))
+      .map(([index, v]) => ({ index: Number(index), start: v.start, headingAt: v.headingAt, predicted: !!v.predicted, predictedNear: !!v.predictedNear }))
+    if (!verdicts.length) return {}
+    // speech on the chapters: a heading heard LATE or EARLY stays low confidence where it lands
+    const chapters = this.mergeSpeech(snap, speech).chapters
+    const changed = await chapterSnapRunner.placeLocatedStarts({
+      chapters,
+      verdicts,
+      timeline,
+      T,
+      options: { ...chapterSnap.DEFAULT_OPTIONS },
+      signal,
+      deadlineMs: this.timing.snapDeadlineMs,
+      ...(this.detect ? { detect: this.detect } : {})
+    })
+    return Object.fromEntries([...changed.entries()].map(([index, p]) => [String(index), p]))
+  }
+
+  /**
    * Listen again with a clip that starts in the previous sentence, at starts where no heading was heard
    * (chapterPlan.recheckTargets): Whisper drops a short first word ("36.") after a second or two of silence. The part
    * after the words the before clip ended with is assessed (chapterbotSpeech.textAfterAnchor). Titles are the ones the
@@ -1438,8 +1487,8 @@ class AutoPipelineManager extends EventEmitter {
    * @returns {Promise<{rechecked: number, confirmed: number, failed: boolean}>} failed: chapterbot did not answer a
    *   batch (busy or failing); the verdicts of the batches before it are kept, the rest is listened to again later
    */
-  async runHeadingRecheck({ snap, timeline, speech, T, check = () => {}, signal = null }) {
-    const pre = chapterPlan.applyRetitle(this.mergeSpeech(snap, speech), T)
+  async runHeadingRecheck({ snap, timeline, speech, placed = null, T, check = () => {}, signal = null }) {
+    const pre = chapterPlan.applyRetitle(this.mergeSpeech(snap, speech, placed), T)
     const targets = chapterPlan.recheckTargets(pre.snap)
     if (!targets.length) return { rechecked: 0, confirmed: 0, failed: false }
     const titles = (pre.suggested || pre.snap.proposedChapters).map((c) => c.title)
@@ -1454,15 +1503,31 @@ class AutoPipelineManager extends EventEmitter {
   }
 
   /**
-   * The snap response with the speech verdicts filled in (speech never moves a start; it may only lower confidence).
+   * The snap response with the speech verdicts filled in. A verdict may only lower confidence; the starts the speech
+   * check located (`placed`, see placeLocated) move, with the reason and confidence of their placement.
    */
-  mergeSpeech(snap, speech) {
+  mergeSpeech(snap, speech, placed = null) {
     const merged = clone(snap)
+    let moved = false
     for (const c of merged.chapters) {
+      const p = placed?.[String(c.index)]
+      if (p) {
+        moved = moved || p.proposedStart !== c.proposedStart
+        c.proposedStart = p.proposedStart
+        c.delta = Math.round((c.proposedStart - c.originalStart) * 1000) / 1000
+        c.changed = c.delta !== 0
+        c.reason = p.reason
+        c.confidence = p.confidence
+        c.pause = p.pause
+      }
       const v = speech[String(c.index)]
       if (!v) continue
       c.speech = v.speech
       if (v.confidence) c.confidence = chapterSnap.lowerConfidence(c.confidence, v.confidence)
+    }
+    if (moved && Array.isArray(merged.proposedChapters)) {
+      merged.proposedChapters = merged.proposedChapters.map((pc, i) => ({ ...pc, start: merged.chapters[i].proposedStart, end: i + 1 < merged.chapters.length ? merged.chapters[i + 1].proposedStart : pc.end }))
+      if (merged.stats) merged.stats = { ...merged.stats, moved: merged.chapters.filter((c) => c.changed).length }
     }
     return merged
   }
@@ -1578,7 +1643,7 @@ class AutoPipelineManager extends EventEmitter {
       check()
       // placeholder titles offset against the spoken numbers: titles from the speech (confident ones only; the rest
       // are suggestions in the review)
-      const { snap: merged, retitle, suggested } = chapterPlan.applyRetitle(this.mergeSpeech(analysis.snap, analysis.speech), T)
+      const { snap: merged, retitle, suggested } = chapterPlan.applyRetitle(this.mergeSpeech(analysis.snap, analysis.speech, analysis.placed), T)
       const evaluation = chapterPlan.evaluatePolicy({ source: source.kind, snap: merged, extra: [...extra, ...(speechNote ? [speechNote] : [])] })
       const proposed = plainChapters(merged.proposedChapters)
       const forReview = suggested ? plainChapters(suggested) : proposed
@@ -1686,8 +1751,20 @@ class AutoPipelineManager extends EventEmitter {
     // chapterbot answered: the failed tries before no longer count
     if (progress) analysis.speechTries = 0
     if (unchecked.length) return retryLater(`${unchecked.length} chapters not speech checked`, busy)
+    if (!analysis.placed) {
+      // headings found away from their proposed starts: onto the pause before them (a little silence detection)
+      const placed = await this.placeLocated({ snap: analysis.snap, speech: analysis.speech, timeline, T, signal: this.runAbort?.signal ?? null })
+      check()
+      analysis.placed = placed
+      await this.store.saveAnalysis(libraryItem.id, analysis)
+      const entries = Object.values(placed)
+      const located = entries.filter((p) => p.reason === chapterSnap.REASONS.HEADING_LOCATED).length
+      const aligned = entries.filter((p) => p.reason === chapterSnap.REASONS.ALIGNED_TO_HEADINGS).length
+      const within = entries.length - located - aligned
+      if (entries.length) this.log(state, 'chapters', `speech check: ${located} starts put on the pause before their heading, ${aligned} placed from the headings around them${within ? `, ${within} moved within their pause` : ''}`)
+    }
     if (!analysis.rechecked) {
-      const { rechecked, confirmed, failed } = await this.runHeadingRecheck({ snap: analysis.snap, timeline, speech: analysis.speech, T, check, signal: this.runAbort?.signal ?? null })
+      const { rechecked, confirmed, failed } = await this.runHeadingRecheck({ snap: analysis.snap, timeline, speech: analysis.speech, placed: analysis.placed, T, check, signal: this.runAbort?.signal ?? null })
       if (failed) return retryLater('the second listen did not finish', true)
       analysis.rechecked = true
       await this.store.saveAnalysis(libraryItem.id, analysis)

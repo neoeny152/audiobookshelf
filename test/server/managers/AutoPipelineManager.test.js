@@ -911,6 +911,102 @@ describe('AutoPipelineManager', () => {
       expect(proposal.proposedChapters.map((c) => c.title)).to.deep.equal(['Opening Credits', 'Chapter 1', 'Chapter 2', 'Chapter 3', 'Chapter 4'])
     })
 
+    describe('heading search (chapterLocate) in the speech check', () => {
+      // Orbital / Red Rising Parts III-IV: the narrator reads each heading 9-13 s after Audible's start, which lies in a
+      // short pause in the middle of a sentence (under reanchor's 10 s step, and past what the plain 10 s clip hears)
+      const DRIFT = [0, 9, 10.5, 12, 13]
+      const headingAt = BOOK_STARTS.map((t, i) => t + DRIFT[i])
+      /** filler every second, the heading words at headingAt, silence in the pauses */
+      function bookWords() {
+        const words = []
+        for (let t = 0; t < T; t += 1) {
+          if (pauses.some(([s, e]) => t + 0.6 > s && t < e)) continue
+          if (headingAt.some((h, i) => i > 0 && t >= h - 0.2 && t < h + 1.2)) continue
+          words.push([t, t + 0.6, 'filler'])
+        }
+        headingAt.forEach((h, i) => {
+          if (i === 0) return
+          words.push([h + 0.05, h + 0.45, 'Chapter'])
+          words.push([h + 0.45, h + 0.9, `${i}.`])
+        })
+        return words.sort((a, b) => a[0] - b[0])
+      }
+
+      beforeEach(() => {
+        // a 0.8 s breath at Audible's start (mid-sentence) and the 1.6 s pause the heading follows
+        pauses = BOOK_STARTS.slice(1).flatMap((t, k) => [
+          [t - 0.4, t + 0.4],
+          [headingAt[k + 1] - 1.6, headingAt[k + 1]]
+        ])
+        speechClient.verify = sinon.spy(async ({ starts, beforeSec = 8, afterSec = 10 }) => {
+          const words = bookWords()
+          const text = (from, to) =>
+            words
+              .filter((w) => w[1] > from && w[1] <= to)
+              .map((w) => w[2])
+              .join(' ')
+          return { model: 'fake', results: starts.map((start) => ({ start, before: text(start - beforeSec, start), after: text(start, start + afterSec) })) }
+        })
+      })
+
+      it('without /v1/transcribe the plain check only reports the headings it does not hear at the start', async () => {
+        const id = await createItem({ asin: ASIN })
+        await addItems([id])
+        await runAll()
+        expect(stateOf(id)).to.include({ status: 'needs-review' })
+        expect(stateOf(id).chapters.failing.length).to.be.above(0)
+      })
+
+      it('finds each heading, puts its start on the pause before it and applies the chapters', async () => {
+        speechClient.transcribe = sinon.spy(async ({ ranges }) => {
+          const words = bookWords()
+          return { model: 'fake', results: ranges.map(({ start, length }) => ({ start, length, text: '', words: words.filter((w) => w[0] >= start && w[0] < start + length) })) }
+        })
+        const id = await createItem({ asin: ASIN })
+        await addItems([id])
+        await runAll()
+
+        const state = stateOf(id)
+        expect(state.chapters).to.include({ result: 'applied', count: 5 })
+        const li = await getItem(id)
+        // leadSec before the end of the pause each heading follows
+        expect(li.media.chapters.map((c) => c.start)).to.deep.equal([0, ...headingAt.slice(1).map((h) => h - 0.25)])
+        // the heading search replaced the plain check (no verify request, no second listen)
+        expect(speechClient.transcribe.called).to.equal(true)
+        expect(speechClient.verify.called).to.equal(false)
+        expect(
+          Logger.info
+            .getCalls()
+            .map((c) => String(c.args[0]))
+            .join(' | ')
+        ).to.match(/4 starts put on the pause before their heading/)
+      })
+
+      it('a restart between chunks keeps the located verdicts; the placement runs once every chunk is in', async () => {
+        speechClient.transcribe = sinon.spy(async ({ ranges }) => {
+          const words = bookWords()
+          return { model: 'fake', results: ranges.map(({ start, length }) => ({ start, length, text: '', words: words.filter((w) => w[0] >= start && w[0] < start + length) })) }
+        })
+        const id = await createItem({ asin: ASIN })
+        const item = await getItem(id)
+        const timeline = chapterSnap.buildTimeline(item.media.includedAudioFiles)
+        const snap = await manager.runSnapRounds({ libraryItemId: id, timeline, T, chapters: BOOK_STARTS.map((start, i) => ({ title: BOOK_TITLES[i], start })), itemChapters: item.media.chapters })
+        const speech = {}
+        await manager.runSpeechCheck({ snap, timeline, speech })
+        expect(Object.keys(speech)).to.have.members(['1', '2', '3', '4'])
+        expect(speech['2']).to.include({ headingAt: headingAt[2] + 0.05 })
+        // stored verdicts are the next chunk's anchors
+        expect(manager.locatedAnchors(snap, speech).map((a) => a.ref)).to.deep.equal(BOOK_STARTS.slice(1))
+        const placed = await manager.placeLocated({ snap, speech, timeline, T })
+        const merged = manager.mergeSpeech(snap, speech, placed)
+        expect(merged.chapters.slice(1).map((c) => [c.proposedStart, c.reason, c.confidence])).to.deep.equal(headingAt.slice(1).map((h) => [h - 0.25, 'heading-located', 'high']))
+        expect(merged.proposedChapters.map((c) => c.start)).to.deep.equal([0, ...headingAt.slice(1).map((h) => h - 0.25)])
+        expect(merged.proposedChapters[0].end).to.equal(headingAt[1] - 0.25)
+        // without placements nothing moves (an analysis saved by an older server)
+        expect(manager.mergeSpeech(snap, speech).chapters.map((c) => c.proposedStart)).to.deep.equal(snap.chapters.map((c) => c.proposedStart))
+      })
+    })
+
     it('gives up after 6 tries: needs review, speech check unavailable', async () => {
       speech.busyCalls = 100
       const id = await createItem()

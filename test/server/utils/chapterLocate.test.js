@@ -4,7 +4,7 @@ const sinon = require('sinon')
 const Logger = require('../../../server/Logger')
 const chapterSnap = require('../../../server/utils/chapterSnap')
 const chapterSnapRunner = require('../../../server/utils/chapterSnapRunner')
-const { timedTokens, searchKey, findHeadings, startBefore, createLocator, _anchorCache } = require('../../../server/utils/chapterLocate')
+const { timedTokens, searchKey, findHeadings, startBefore, mergeWords, createLocator, _anchorCache } = require('../../../server/utils/chapterLocate')
 
 /** Words for a book where chapter k's heading is spoken at headings[k]: filler every second, the heading two words */
 function bookWords(headings) {
@@ -96,6 +96,29 @@ describe('chapterLocate', () => {
           0.25
         )
       ).to.be.closeTo(2.95, 1e-9)
+    })
+    it('a wider window replaces the words it covers (Whisper times them a little differently in each clip)', () => {
+      // The Man Made of Smoke, Prologue: the 35 s and the 120 s window both hold the first sentence
+      const words = [
+        [38.06, 38.5, 'Zarzah.'],
+        [65.1, 65.5, 'It'],
+        [65.5, 65.62, 'could']
+      ]
+      mergeWords(
+        words,
+        [
+          [38.1, 38.5, 'Zarzah.'],
+          [65.12, 65.5, 'It'],
+          [65.52, 65.64, 'could'],
+          [100, 100.4, 'later']
+        ],
+        5,
+        125
+      )
+      expect(words.map((w) => w[2]).join(' ')).to.equal('Zarzah. It could later')
+      // outside the new window the words stay
+      mergeWords(words, [[200, 200.5, 'end']], 150, 250)
+      expect(words.map((w) => w[2]).join(' ')).to.equal('Zarzah. It could later end')
     })
   })
 
@@ -298,6 +321,23 @@ describe('chapterLocate', () => {
       expect(verdicts).to.deep.equal([{ index: 1, speech: { heading: true } }])
     })
 
+    it('starts from the anchors of an earlier chunk (seedAnchors): the first window already holds the heading', async () => {
+      const client = fakeClient(
+        bookWords([
+          { n: 1, at: 1040 },
+          { n: 2, at: 2040 }
+        ])
+      )
+      // chapter 1 was located by the chunk before (1000 -> 1039.75); chapter 2's heading is 40 s after its start too
+      const locator = createLocator({ titles, client, seedAnchors: [{ ref: 1000, found: 1039.75 }] })
+      const { verdicts } = await locator.verify({ proposals: proposals([[2, 2000]]), timeline, signal: null })
+      expect(verdicts[0]).to.include({ index: 2, headingAt: 2040 })
+      // one transcription: no wider windows
+      expect(client.transcribe.callCount).to.equal(1)
+      expect(client.transcribe.firstCall.args[0].ranges[0].start).to.be.closeTo(2000 - 20, 1e-9)
+      expect(client.transcribe.firstCall.args[0].ranges[0].start + client.transcribe.firstCall.args[0].ranges[0].length).to.be.closeTo(2039.75 + 15, 1e-9)
+    })
+
     it('reports a busy sidecar', async () => {
       const error = Object.assign(new Error('busy'), { code: 'http_error', status: 503 })
       const { verdicts, warnings } = await createLocator({ titles, client: fakeClient([], { transcribeError: error }) }).verify({
@@ -407,6 +447,47 @@ describe('chapterLocate', () => {
         verifiers: [createLocator({ titles, client, cacheKey: 'li-pr2' })]
       })
       expect(noPause.chapters[2].reason).to.not.equal('aligned-to-headings')
+    })
+
+    it('a heading heard right after the pause the snap chose confirms it (heading-located)', async () => {
+      // Orbital "Orbit 9": the snap moved the start 8 s to the pause before the heading, medium confidence (a move the
+      // list does not predict); the transcript has the heading right after that pause
+      const client = fakeClient(
+        bookWords([
+          { n: 1, at: 1040.05 },
+          { n: 2, at: 2040.05 },
+          { n: 3, at: 3040.05 }
+        ])
+      )
+      const snapped = [0, 1032, 2032, 3032].map((start, id) => ({ id, title: titles[id], start }))
+      const result = await chapterSnapRunner.runSnap({
+        libraryItemId: 'li-a',
+        timeline,
+        T: 4000,
+        chapters: snapped,
+        options: { ...chapterSnap.DEFAULT_OPTIONS, verify: true },
+        detect,
+        verifiers: [createLocator({ titles, client })]
+      })
+      expect(result.chapters.slice(1).map((c) => [c.proposedStart, c.reason, c.confidence])).to.deep.equal([
+        [1039.75, 'heading-located', 'high'],
+        [2039.75, 'heading-located', 'high'],
+        [3039.75, 'heading-located', 'high']
+      ])
+
+      // the same through placeLocatedStarts: a start already on that pause, rated medium by the snap
+      const chapters = [0, 1039.75, 2039.75, 3039.75].map((start, index) => ({ index, originalStart: start - 8, proposedStart: start, reason: 'nearest-longest-pause', confidence: 'medium', pause: { start: start - 1.25, end: start + 0.25 }, speech: { heading: true } }))
+      chapters[0].reason = 'first-chapter'
+      const changed = await chapterSnapRunner.placeLocatedStarts({ chapters, verdicts: [{ index: 2, start: 2039.8, headingAt: 2040.05 }], timeline, T: 4000, options: chapterSnap.DEFAULT_OPTIONS, detect })
+      expect([...changed.keys()]).to.deep.equal([2])
+      expect(changed.get(2)).to.include({ proposedStart: 2039.75, reason: 'heading-located', confidence: 'high' })
+    })
+
+    it('a near prediction only slides the start to the end of the pause it is in, keeping its reason and confidence', async () => {
+      // The Man Made of Smoke, Prologue: no "Prologue" is read; the start lies in the 7.85 s pause after the credits
+      const chapters = [0, 1039, 2039.75].map((start, index) => ({ index, originalStart: start, proposedStart: start, reason: index ? 'inside-pause' : 'first-chapter', confidence: 'high', pause: index ? { start: start - 1, end: start + 0.5 } : null, speech: null }))
+      const changed = await chapterSnapRunner.placeLocatedStarts({ chapters, verdicts: [{ index: 1, start: 1039.6, headingAt: 1039.6, predicted: true, predictedNear: true }], timeline, T: 4000, options: chapterSnap.DEFAULT_OPTIONS, detect })
+      expect(changed.get(1)).to.include({ proposedStart: 1039.75, reason: 'inside-pause', confidence: 'high' })
     })
 
     it('does not move a located start past a neighbour', async () => {

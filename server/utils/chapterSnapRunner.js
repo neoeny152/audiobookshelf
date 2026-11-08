@@ -267,13 +267,26 @@ const LOCATE_HOLDING_MAX = 3
 const LOCATE_PREDICT_RANGE = 3
 const LOCATE_WINDOW = 4
 
+/** A start at `target` stays between its neighbours (MIN_GAP from each) */
+function keepsOrder(proposals, i, target, T) {
+  const prev = proposals[i - 1].proposedStart
+  const next = i + 1 < proposals.length ? proposals[i + 1].proposedStart : T
+  return target > prev + chapterSnap.MIN_GAP - 1e-9 && target < next - chapterSnap.MIN_GAP + 1e-9
+}
+
 async function placeLocated({ located, proposals, starts, timeline, T, options, detect, signal, deadlineMs, pool, now }) {
   const targets = located.map((l) => l.headingAt)
   const indexes = new Set(targets.map((_, k) => k))
   let pauses = []
   try {
     const windowOptions = { ...options, windowSec: LOCATE_WINDOW, headingLookbackSec: 0 }
-    const plan = chapterSnap.planSegments([0, ...targets].map((t, k) => (k === 0 ? 0 : t)), new Set([...indexes].map((k) => k + 1)), timeline, T, windowOptions)
+    const plan = chapterSnap.planSegments(
+      [0, ...targets].map((t, k) => (k === 0 ? 0 : t)),
+      new Set([...indexes].map((k) => k + 1)),
+      timeline,
+      T,
+      windowOptions
+    )
     const { results } = await runPool({ segments: plan.segments, timeline, options: windowOptions, detect, signal, deadlineMs, pool, now })
     const ok = plan.segments.map((seg, k) => ({ seg, result: results[k] })).filter((x) => x.result.status === 'ok')
     pauses = chapterSnap.toBookPauses(
@@ -294,18 +307,32 @@ async function placeLocated({ located, proposals, starts, timeline, T, options, 
       pause = around.reduce((best, p) => (p.end - p.start > best.end - best.start ? p : best))
       if (near && !(pause.start - chapterSnap.SLACK <= proposal.proposedStart && proposal.proposedStart <= pause.end + chapterSnap.SLACK)) continue
       target = Math.max(pause.start, pause.end - options.leadSec)
+      if (near) {
+        // the same silence, so it plays the same: the snap's reason and confidence stay (the prediction adds no doubt)
+        if (Math.abs(target - proposal.proposedStart) < 0.05 || !keepsOrder(proposals, proposal.index, target, T)) continue
+        proposal.proposedStart = Math.round(target * 1000) / 1000
+        proposal.pause = pause
+        continue
+      }
     } else {
       const holding = pauses.find((p) => p.start - chapterSnap.SLACK <= headingAt && headingAt <= p.end && p.end - headingAt <= LOCATE_HOLDING_MAX && !p.endClipped)
       const candidates = pauses.filter((p) => p.end >= headingAt - LOCATE_PAUSE_BEFORE && p.end <= headingAt + LOCATE_PAUSE_AFTER && !p.endClipped)
       pause = holding || candidates[candidates.length - 1] || null
       if (pause) target = Math.max(pause.start, pause.end - options.leadSec)
     }
-    // already there: keep the snap's reason
-    if (Math.abs(target - proposal.proposedStart) < 0.05) continue
+    if (Math.abs(target - proposal.proposedStart) < 0.05) {
+      // already there: the heading word follows the pause the snap chose, which confirms that pause as a located one
+      // does (a snap move the source list did not predict is no longer in doubt). A prediction keeps the snap's reason.
+      if (!predicted && pause && proposal.reason !== chapterSnap.REASONS.HEADING_LOCATED) {
+        proposal.reason = chapterSnap.REASONS.HEADING_LOCATED
+        proposal.pause = pause
+        proposal.confidence = chapterSnap.confidenceFor(proposal)
+        if (proposal.speech?.late || proposal.speech?.early) proposal.confidence = chapterSnap.lowerConfidence(proposal.confidence, 'low')
+      }
+      continue
+    }
     const i = proposal.index
-    const prev = proposals[i - 1].proposedStart
-    const next = i + 1 < proposals.length ? proposals[i + 1].proposedStart : T
-    if (!(target > prev + chapterSnap.MIN_GAP - 1e-9 && target < next - chapterSnap.MIN_GAP + 1e-9)) {
+    if (!keepsOrder(proposals, i, target, T)) {
       Logger.debug(`[ChapterSnap] Located heading of chapter ${i} at ${headingAt} would break the order, not moved`)
       if (proposal.speech) proposal.speech = { ...proposal.speech, located: false }
       continue
@@ -318,6 +345,42 @@ async function placeLocated({ located, proposals, starts, timeline, T, options, 
   }
 }
 
+/**
+ * placeLocated for a snap response whose speech check ran after the snap (the auto pipeline checks the proposals in
+ * chunks, see AutoPipelineManager.runSpeechCheck): the located verdicts move the response's chapters onto the pause
+ * before their heading, exactly as runSnap's verifier seam does.
+ *
+ * @param {Object} params
+ * @param {Object[]} params.chapters - snap response chapters (index, originalStart, proposedStart, reason, confidence, pause, speech)
+ * @param {{index: number, start: number, headingAt?: number, predicted?: boolean, predictedNear?: boolean}[]} params.verdicts
+ * @param {import('./chapterSnap').TimelineTrack[]} params.timeline
+ * @param {number} params.T
+ * @param {import('./chapterSnap').SnapOptions} params.options
+ * @returns {Promise<Map<number, {proposedStart: number, reason: string, confidence: string, pause: Object|null}>>} the
+ *   chapters whose start, reason or confidence changed
+ */
+async function placeLocatedStarts({ chapters, verdicts, timeline, T, options, signal = null, deadlineMs = DEADLINE_MS, detect = defaultDetect, pool = POOL, now = Date.now }) {
+  const proposals = chapters.map((c) => ({ index: c.index, originalStart: c.originalStart, proposedStart: c.proposedStart, reason: c.reason, confidence: c.confidence, pause: c.pause ? { ...c.pause } : null, speech: c.speech || null, ...(Number.isFinite(c.expectedDelta) ? { expectedDelta: c.expectedDelta } : {}) }))
+  const located = []
+  for (const v of verdicts) {
+    const proposal = proposals[v?.index]
+    if (!proposal || proposal.index === 0 || !Number.isFinite(v.start)) continue
+    located.push({ proposal, start: v.start, headingAt: Number.isFinite(v.headingAt) ? v.headingAt : v.start, predicted: v.predicted === true, near: v.predictedNear === true })
+  }
+  const changed = new Map()
+  if (!located.length) return changed
+  const before = proposals.map((p) => ({ proposedStart: p.proposedStart, reason: p.reason, confidence: p.confidence }))
+  await placeLocated({ located, proposals, starts: proposals.map((p) => p.proposedStart), timeline, T, options, detect, signal, deadlineMs, pool, now })
+  if (signal?.aborted) throw snapError('SNAP_ABORTED', 'Chapter snap aborted')
+  proposals.forEach((p, i) => {
+    const b = before[i]
+    if (p.proposedStart !== b.proposedStart || p.reason !== b.reason || p.confidence !== b.confidence) {
+      changed.set(p.index, { proposedStart: p.proposedStart, reason: p.reason, confidence: p.confidence, pause: p.pause ? { start: p.pause.start, end: p.pause.end, duration: Math.round((p.pause.end - p.pause.start) * 1000) / 1000, startClipped: !!p.pause.startClipped, endClipped: !!p.pause.endClipped, crossesFileBoundary: !!p.pause.crossesFileBoundary } : null })
+    }
+  })
+  return changed
+}
+
 module.exports = {
   POOL,
   MAX_JOBS,
@@ -325,6 +388,7 @@ module.exports = {
   DEADLINE_MS,
   acquire,
   runSnap,
+  placeLocatedStarts,
   /** for tests */
   _runningJobs: runningJobs
 }

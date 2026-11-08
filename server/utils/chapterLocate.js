@@ -178,9 +178,14 @@ function headingShift(title, heard) {
 
 const referenceOf = (p) => (Number.isFinite(p.referenceStart) ? p.referenceStart : p.originalStart)
 
-function mergeWords(into, words) {
-  const seen = new Set(into.map((w) => `${w[0]}|${w[2]}`))
-  for (const w of words) if (!seen.has(`${w[0]}|${w[2]}`)) into.push(w)
+/**
+ * Add a window's words: they replace the words already there between `from` and `to` (Whisper times the same words a
+ * little differently in another clip, so keeping both would read every word twice: "It It could could be")
+ */
+function mergeWords(into, words, from = -Infinity, to = Infinity) {
+  const kept = into.filter((w) => w[0] < from || w[0] >= to)
+  into.length = 0
+  into.push(...kept, ...words)
   into.sort((a, b) => a[0] - b[0])
 }
 
@@ -198,8 +203,10 @@ function mergeWords(into, words) {
  * @param {number} [params.deadlineMs]
  * @param {number} [params.maxStarts]
  * @param {Function} [params.fallback] - plain verify({proposals, timeline, signal}) for a sidecar without /v1/transcribe
+ * @param {{ref: number, found: number}[]} [params.seedAnchors] - headings found before (e.g. by an earlier chunk of
+ *   the auto pipeline's speech check, which keeps its verdicts across restarts): reference start -> located start
  */
-function createLocator({ titles, skipReasons = new Set(), leadSec = 0.25, cacheKey = null, client = chapterbotClient, now = Date.now, deadlineMs = speech.VERIFY_DEADLINE_MS, maxStarts = speech.MAX_VERIFY_STARTS, fallback = null }) {
+function createLocator({ titles, skipReasons = new Set(), leadSec = 0.25, cacheKey = null, client = chapterbotClient, now = Date.now, deadlineMs = speech.VERIFY_DEADLINE_MS, maxStarts = speech.MAX_VERIFY_STARTS, fallback = null, seedAnchors = [] }) {
   const deadlineAt = now() + deadlineMs
   const cost = (sec) => EST_MS_PER_REQUEST + EST_MS_PER_AUDIO_SEC * sec
 
@@ -229,6 +236,7 @@ function createLocator({ titles, skipReasons = new Set(), leadSec = 0.25, cacheK
       }
 
       const anchors = cachedAnchors(cacheKey, now())
+      for (const a of seedAnchors) if (Number.isFinite(a?.ref) && Number.isFinite(a?.found)) anchors.set(Math.round(a.ref * 100) / 100, a.found)
       const nearestAnchors = (ref) => {
         let before = null
         let after = null
@@ -286,7 +294,7 @@ function createLocator({ titles, skipReasons = new Set(), leadSec = 0.25, cacheK
         let hit = null
         let settled = false
         try {
-          mergeWords(words, await transcribe(firstFrom, firstTo))
+          mergeWords(words, await transcribe(firstFrom, firstTo), firstFrom, firstTo)
           if (search) {
             const pick = (ws, lo, hi) => {
               const hits = findHeadings(timedTokens(ws), search).filter((h) => h.start >= lo && h.start <= hi)
@@ -315,7 +323,7 @@ function createLocator({ titles, skipReasons = new Set(), leadSec = 0.25, cacheK
                 if (verdicts.length) hit = undefined
                 break
               }
-              mergeWords(words, await transcribe(from, to))
+              mergeWords(words, await transcribe(from, to), from, to)
               hit = pick(words, from, to)
             }
           }
@@ -410,6 +418,7 @@ module.exports = {
   searchKey,
   findHeadings,
   startBefore,
+  mergeWords,
   createLocator,
   /** for tests */
   _anchorCache: anchorCache
