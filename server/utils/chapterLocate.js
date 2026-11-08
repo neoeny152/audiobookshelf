@@ -195,14 +195,24 @@ function headingShift(title, heard) {
 
 const referenceOf = (p) => (Number.isFinite(p.referenceStart) ? p.referenceStart : p.originalStart)
 
+/** A word of another window this close to one already there, with the same text, is the same word */
+const SAME_WORD_SEC = 0.6
+const wordKey = (w) =>
+  String(w[2])
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '')
+
 /**
- * Add a window's words: they replace the words already there between `from` and `to` (Whisper times the same words a
- * little differently in another clip, so keeping both would read every word twice: "It It could could be")
+ * Add a window's words to the ones transcribed before. Whisper times the same words a little differently in another
+ * clip, so a word already there (same text within SAME_WORD_SEC) is not added again ("It It could could be"); every
+ * other word is kept from both windows, since a longer clip sometimes drops a stretch the shorter one had (Peck & Peck:
+ * the 2 and 6 minute windows lost the bonus interview's first sentence after a long pause).
  */
-function mergeWords(into, words, from = -Infinity, to = Infinity) {
-  const kept = into.filter((w) => w[0] < from || w[0] >= to)
-  into.length = 0
-  into.push(...kept, ...words)
+function mergeWords(into, words) {
+  for (const w of words) {
+    const key = wordKey(w)
+    if (!into.some((x) => Math.abs(x[0] - w[0]) < SAME_WORD_SEC && wordKey(x) === key)) into.push(w)
+  }
   into.sort((a, b) => a[0] - b[0])
 }
 
@@ -311,7 +321,7 @@ function createLocator({ titles, skipReasons = new Set(), leadSec = 0.25, cacheK
         let hit = null
         let settled = false
         try {
-          mergeWords(words, await transcribe(firstFrom, firstTo), firstFrom, firstTo)
+          mergeWords(words, await transcribe(firstFrom, firstTo))
           if (search) {
             const pick = (ws, lo, hi) => {
               const hits = findHeadings(timedTokens(ws), search).filter((h) => h.start >= lo && h.start <= hi)
@@ -340,7 +350,7 @@ function createLocator({ titles, skipReasons = new Set(), leadSec = 0.25, cacheK
                 if (verdicts.length) hit = undefined
                 break
               }
-              mergeWords(words, await transcribe(from, to), from, to)
+              mergeWords(words, await transcribe(from, to))
               hit = pick(words, from, to)
             }
           }

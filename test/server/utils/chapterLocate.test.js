@@ -126,28 +126,25 @@ describe('chapterLocate', () => {
         )
       ).to.be.closeTo(2.95, 1e-9)
     })
-    it('a wider window replaces the words it covers (Whisper times them a little differently in each clip)', () => {
+    it('merges another window without doubling its words, and keeps what the longer clip dropped', () => {
       // The Man Made of Smoke, Prologue: the 35 s and the 120 s window both hold the first sentence
       const words = [
         [38.06, 38.5, 'Zarzah.'],
         [65.1, 65.5, 'It'],
-        [65.5, 65.62, 'could']
+        [65.5, 65.62, 'could'],
+        [80, 80.4, 'kept']
       ]
-      mergeWords(
-        words,
-        [
-          [38.1, 38.5, 'Zarzah.'],
-          [65.12, 65.5, 'It'],
-          [65.52, 65.64, 'could'],
-          [100, 100.4, 'later']
-        ],
-        5,
-        125
-      )
-      expect(words.map((w) => w[2]).join(' ')).to.equal('Zarzah. It could later')
-      // outside the new window the words stay
-      mergeWords(words, [[200, 200.5, 'end']], 150, 250)
-      expect(words.map((w) => w[2]).join(' ')).to.equal('Zarzah. It could later end')
+      mergeWords(words, [
+        [38.1, 38.5, 'Zarzah'],
+        [65.12, 65.5, 'It'],
+        [65.52, 65.64, 'could'],
+        [100, 100.4, 'later']
+      ])
+      // Peck & Peck: "kept" is only in the first window
+      expect(words.map((w) => w[2]).join(' ')).to.equal('Zarzah. It could kept later')
+      // the same text further away is another word
+      mergeWords(words, [[66.5, 66.7, 'It']])
+      expect(words.map((w) => w[2]).join(' ')).to.equal('Zarzah. It could It kept later')
     })
   })
 
