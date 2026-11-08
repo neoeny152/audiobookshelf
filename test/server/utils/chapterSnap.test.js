@@ -829,6 +829,205 @@ describe('chapterSnap', () => {
     })
   })
 
+  describe('driftExpectations', () => {
+    // [originalStart, proposedStart, pause length, reason] -> proposals; the pause ends leadSec (0.25) after the start
+    const L = REASONS.HEADING_LOOKBACK
+    const N = REASONS.NEAREST_LONGEST_PAUSE
+    const I = REASONS.INSIDE_PAUSE
+    const build = (rows) => [
+      { index: 0, originalStart: 0, proposedStart: 0, reason: REASONS.FIRST_CHAPTER, pause: null },
+      ...rows.map(([o, p, len, reason = N], k) => ({ index: k + 1, originalStart: o, proposedStart: p, reason, pause: reason === I ? pause(o - 1, o - 1 + len) : pause(p + 0.25 - len, p + 0.25) }))
+    ]
+    const confidences = (proposals) => chapterSnap.driftExpectations(proposals).map((p) => chapterSnap.confidenceFor(p))
+
+    it('measures a steady drift against the neighbours (Half His Age: the Audible list runs 8.7 s long, chapter 59 at -5.4 s)', () => {
+      // real snap moves of Half His Age chapters 47-62 (every heading heard right after the new start)
+      const rows = [
+        [9681.977, 9677.741, 4.067],
+        [9987.923, 9983.581, 4.144],
+        [10182.157, 10177.712, 4.091],
+        [10255.206, 10250.659, 4.05],
+        [10291.87, 10287.218, 4.118, L],
+        [10372.768, 10368.035, 4.055],
+        [10436.274, 10431.442, 4.114],
+        [10616.112, 10611.133, 4.087],
+        [10770.06, 10765.005, 4.053],
+        [10898.141, 10892.984, 4.216],
+        [11023.737, 11018.488, 4.139],
+        [11237.917, 11232.577, 4.137],
+        [11390.17, 11384.724, 4.074],
+        [11556.099, 11550.56, 4.089, L],
+        [11699.087, 11693.455, 4.129],
+        [11825.728, 11820.015, 4.198]
+      ]
+      const proposals = build(rows)
+      // before: past HIGH_DELTA from the list's own start
+      expect(proposals.slice(9).map((p) => chapterSnap.confidenceFor(p))).to.deep.equal(Array(8).fill('medium'))
+      expect(confidences(proposals).slice(1)).to.deep.equal(Array(16).fill('high'))
+      expect(proposals[13].expectedDelta).to.be.closeTo(-5.3, 0.15)
+    })
+
+    it('follows a list that is offset from a file joint on, with one side of anchors (Nothing To See Here)', () => {
+      const rows = [
+        [32.17, 32.17, 4.82, I],
+        [37.848, 35.229, 2.706],
+        // offset by a joint: about -6 s from here on
+        [3554.789, 3549.022, 3.775, L],
+        [5997.783, 5991.976, 3.6, L],
+        [7269.864, 7263.937, 3.602, L],
+        [8477.115, 8471.156, 3.74, L],
+        [9936.024, 9929.861, 3.578, L],
+        [13126.097, 13119.841, 3.593, L],
+        [14411.669, 14405.329, 3.572, L],
+        [17487.592, 17481.128, 3.594, L],
+        [19807.428, 19800.892, 3.652, L],
+        [20422.664, 20416.033, 3.578, L],
+        [22001.388, 21994.644, 3.574, L]
+      ]
+      const proposals = build(rows)
+      const before = proposals.map((p) => chapterSnap.confidenceFor(p))
+      expect(before.slice(3)).to.deep.equal(Array(11).fill('medium'))
+      expect(confidences(proposals).slice(3)).to.deep.equal(Array(11).fill('high'))
+      // chapter 3 has a single anchor before it (-2.6 s): only the anchors after it lie on one line
+      expect(proposals[3].expectedDelta).to.be.closeTo(-5.77, 0.25)
+      // the start inside a pause is no anchor, and chapter 2 moved by less than HIGH_DELTA anyway
+      expect(proposals[1].expectedDelta).to.equal(undefined)
+      expect(chapterSnap.confidenceFor(proposals[2])).to.equal('high')
+    })
+
+    it('keeps scattered moves measured from the source start (Red Rising Part III: pauses picked on both sides)', () => {
+      const rows = [
+        [22703.532, 22701.003, 1.464],
+        [24373.65, 24369.49, 1.592, L],
+        [27316.43, 27307.497, 2.081, L],
+        [28274.322, 28283.497, 5.181],
+        [29012.484, 29004.377, 1.845, L],
+        [30782.169, 30791.236, 5.258],
+        [31884.536, 31883.55, 1.803],
+        [33811.536, 33806.284, 2.463, L],
+        [35650.649, 35649.475, 1.688],
+        [36789.007, 36783.652, 2.543, L],
+        [38640.821, 38632.985, 2.404, L]
+      ]
+      const proposals = build(rows)
+      const before = proposals.map((p) => chapterSnap.confidenceFor(p))
+      expect(before.filter((c) => c === 'medium').length).to.equal(7)
+      expect(confidences(proposals)).to.deep.equal(before)
+      expect(proposals.filter((p) => p.expectedDelta !== undefined)).to.deep.equal([])
+    })
+
+    // five chapters after the first, all moved 6 s back onto a long pause (index 1-5), with overrides
+    const steady = (overrides = {}) =>
+      build(
+        [1000, 2000, 3000, 4000, 5000].map((o, k) => {
+          const [p, len] = overrides[k + 1] || [o - 6, 4]
+          return [o, p, len]
+        })
+      )
+
+    it('never makes a move count as worse than from the source start', () => {
+      // neighbours drift by -6 s, this start moved by -1.5 s: still high, as without drift
+      const proposals = steady({ 3: [2998.5, 4] })
+      chapterSnap.driftExpectations(proposals)
+      expect(proposals[3].expectedDelta).to.equal(-6)
+      expect(chapterSnap.confidenceFor(proposals[3])).to.equal('high')
+      expect(chapterSnap.moveOffExpected(proposals[3])).to.be.closeTo(1.5, 1e-9)
+    })
+
+    it('needs DRIFT_MIN_ANCHORS long, unclipped pause moves on one line, the start itself left out', () => {
+      const all = steady()
+      chapterSnap.driftExpectations(all)
+      expect(all.map((p) => p.expectedDelta)).to.deep.equal([undefined, -6, -6, -6, -6, -6])
+
+      // three anchors only: each start has two or three others
+      const few = build([
+        [1000, 994, 4],
+        [2000, 1994, 4],
+        [3000, 2994, 4],
+        [4000, 3994, 4]
+      ])
+      chapterSnap.driftExpectations(few)
+      expect(few.map((p) => p.expectedDelta)).to.deep.equal([undefined, undefined, undefined, undefined, undefined])
+
+      // a short pause (under LONG_PAUSE) is no anchor
+      const short = steady({ 2: [1994, 1.1] })
+      chapterSnap.driftExpectations(short)
+      expect(short[5].expectedDelta).to.equal(undefined)
+      expect(short[2].expectedDelta).to.equal(-6)
+
+      // neither is a clipped pause
+      const clipped = steady()
+      clipped[1].pause.endClipped = true
+      chapterSnap.driftExpectations(clipped)
+      expect(clipped[5].expectedDelta).to.equal(undefined)
+
+      // nor a start already inside a pause, or one the order pass put back
+      const inside = steady()
+      Object.assign(inside[1], { reason: REASONS.INSIDE_PAUSE, proposedStart: 1000, pause: pause(998, 1002) })
+      inside[2].reason = REASONS.ORDER_CONFLICT
+      chapterSnap.driftExpectations(inside)
+      expect(inside[5].expectedDelta).to.equal(undefined)
+      expect(inside[1].expectedDelta).to.equal(undefined)
+      expect(inside[2].expectedDelta).to.equal(undefined)
+
+      // -6, -4.2, -6, -6: the second is 1.26 s off their line
+      const off = steady({ 2: [1995.8, 4] })
+      chapterSnap.driftExpectations(off)
+      expect(off[5].expectedDelta).to.equal(undefined)
+      // -6, -5.4, -6, -6: all within DRIFT_FIT_TOL of their line, read at 5000 s
+      const near = steady({ 2: [1994.6, 4] })
+      chapterSnap.driftExpectations(near)
+      expect(near[5].expectedDelta).to.be.closeTo(-6, 1e-9)
+
+      // a line that runs faster than DRIFT_MAX_RATE (2 %) is no drift
+      const fast = build([
+        [1000, 990, 4],
+        [1200, 1186, 4],
+        [1400, 1382, 4],
+        [1600, 1578, 4],
+        [1800, 1774, 4]
+      ])
+      chapterSnap.driftExpectations(fast)
+      expect(fast[5].expectedDelta).to.equal(undefined)
+    })
+
+    it('follows a steep steady drift with the line through the anchors', () => {
+      // 0.9 s more per chapter: a running offset of the neighbours would be seconds off, the line is not
+      const rows = Array.from({ length: 10 }, (_, k) => {
+        const t = 2400 + k * 1800
+        return [t * 1.0005 - 0.6, t - 0.25, 4]
+      })
+      const proposals = build(rows)
+      expect(confidences(proposals).slice(1)).to.deep.equal(Array(10).fill('high'))
+      proposals.slice(1).forEach((p) => expect(Math.abs(p.proposedStart - p.originalStart - p.expectedDelta)).to.be.lessThan(0.01))
+      expect(chapterSnap.driftLine([{ t: 0, delta: 0 }, { t: 1000, delta: -0.5 }, { t: 2000, delta: -1 }]).at(4000)).to.be.closeTo(-2, 1e-9)
+    })
+
+    it('is reported in the response and recomputed on every call', () => {
+      const proposals = steady()
+      chapterSnap.driftExpectations(proposals)
+      for (const p of proposals) p.confidence = chapterSnap.confidenceFor(p)
+      const response = chapterSnap.buildResponse({
+        libraryItemId: 'li-1',
+        T: 6000,
+        options: opts(),
+        chapters: proposals.map((p) => ({ id: p.index, title: `Chapter ${p.index}`, start: p.originalStart })),
+        proposals,
+        timeline: [track(0, 0, 6000)],
+        complete: true,
+        stats: { segments: 5, ffmpegCalls: 5, failedSegments: 0, analysedSec: 250, pausesFound: 5, elapsedMs: 5 },
+        warnings: []
+      })
+      expect(response.chapters.map((c) => c.expectedDelta)).to.deep.equal([undefined, -6, -6, -6, -6, -6])
+      expect(response.chapters[0]).to.not.have.property('expectedDelta')
+      proposals[2].proposedStart = 2000
+      proposals[2].reason = REASONS.ORDER_CONFLICT
+      chapterSnap.driftExpectations(proposals)
+      expect(proposals[4].expectedDelta).to.equal(undefined)
+      expect(proposals[2].expectedDelta).to.equal(undefined)
+    })
+  })
+
   describe('buildResponse', () => {
     it('builds proposedChapters that pass the updateMediaChapters payload check', () => {
       const chapters = [

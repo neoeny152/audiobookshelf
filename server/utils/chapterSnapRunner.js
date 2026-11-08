@@ -187,6 +187,8 @@ async function runSnap({ libraryItemId, timeline, T, chapters, itemChapters = []
     Logger.error(`[ChapterSnap] Order assertion failed for "${libraryItemId}", returning original starts`)
   }
 
+  // a source list that drifts against the audio: each move is measured against its neighbours' running offset
+  chapterSnap.driftExpectations(proposals)
   for (const proposal of proposals) {
     proposal.confidence = chapterSnap.confidenceFor(proposal)
     proposal.speech = null
@@ -212,7 +214,13 @@ async function runSnap({ libraryItemId, timeline, T, chapters, itemChapters = []
   if (located.length) await placeLocated({ located, proposals, starts, timeline, T, options, detect, signal, deadlineMs: Math.max(5000, deadlineMs - (now() - startedAt)), pool, now })
 
   // the response reports moves against the caller's starts, not the re-anchored ones
-  if (reanchored) for (const proposal of proposals) proposal.originalStart = inputStarts[proposal.index]
+  if (reanchored) {
+    for (const proposal of proposals) {
+      // the expected move too, so proposedStart - originalStart and expectedDelta stay comparable
+      if (Number.isFinite(proposal.expectedDelta)) proposal.expectedDelta += proposal.originalStart - inputStarts[proposal.index]
+      proposal.originalStart = inputStarts[proposal.index]
+    }
+  }
 
   const complete = failedSegments === 0 && skippedSegments === 0
   const response = chapterSnap.buildResponse({

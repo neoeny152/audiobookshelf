@@ -45,6 +45,19 @@ const HEADING_RATIO = 1.3
 /** ...and at least this many seconds longer */
 const HEADING_MIN_EXTRA = 0.5
 const EPS = 1e-9
+/**
+ * Drift: a source list that runs steadily slower or faster than the audio (a runtime a few seconds off, spread over the
+ * book), or that is offset after a file joint, moves every snapped start by about as much as its neighbours. The move
+ * is then measured against that running offset (see driftExpectations), not against the source start: up to this many
+ * drift anchors on each side of a chapter...
+ */
+const DRIFT_NEIGHBOURS = 4
+/** ...at least this many in one window (both sides together, or one side alone)... */
+const DRIFT_MIN_ANCHORS = 4
+/** ...whose moves all lie within this many seconds of one straight line over time: a steady drift, not scattered pauses */
+const DRIFT_FIT_TOL = 0.75
+/** ...and whose line runs at most this fast (seconds of drift per second of audio, 1 % = 36 s per hour) */
+const DRIFT_MAX_RATE = 0.01
 
 const DEFAULT_OPTIONS = Object.freeze({
   windowSec: 25,
@@ -780,8 +793,100 @@ function resolveOrder(starts, proposals) {
   return { proposals, fallback }
 }
 
+function isPauseMove(proposal) {
+  return proposal.reason === REASONS.NEAREST_LONGEST_PAUSE || proposal.reason === REASONS.HEADING_LOOKBACK
+}
+
 /**
- * @param {SnapProposal} proposal - after the order pass
+ * A start that tells how far the source list is off at its place: moved onto a long pause with both edges analysed,
+ * by at most LOW_DELTA. A start already inside a pause is not one (it says nothing about where in the pause the
+ * chapter begins), and neither is the first chapter, a skipped one or one reverted by the order pass.
+ */
+function isDriftAnchor(proposal) {
+  if (proposal.index === 0 || !proposal.pause || !isPauseMove(proposal)) return false
+  const { pause } = proposal
+  if (pause.end - pause.start < LONG_PAUSE - EPS || pause.startClipped || pause.endClipped) return false
+  return Math.abs(proposal.proposedStart - proposal.originalStart) <= LOW_DELTA + EPS
+}
+
+/**
+ * Least-squares line through the anchors' moves over time, or null when one of them is off it by more than
+ * DRIFT_FIT_TOL or the line runs faster than DRIFT_MAX_RATE. No anchor is left out to make a line fit: pauses picked
+ * here and there can line up once the odd one is dropped (Red Rising Part III), and a start next to a pause picked in
+ * the wrong place is better measured from the list again.
+ *
+ * @param {{t: number, delta: number}[]} points
+ * @returns {{at: (t: number) => number}|null}
+ */
+function driftLine(points) {
+  const n = points.length
+  const meanT = points.reduce((sum, p) => sum + p.t, 0) / n
+  const meanD = points.reduce((sum, p) => sum + p.delta, 0) / n
+  let sxx = 0
+  let sxy = 0
+  for (const p of points) {
+    sxx += (p.t - meanT) ** 2
+    sxy += (p.t - meanT) * (p.delta - meanD)
+  }
+  const rate = sxx > EPS ? sxy / sxx : 0
+  const at = (t) => meanD + rate * (t - meanT)
+  if (Math.abs(rate) > DRIFT_MAX_RATE + EPS) return null
+  if (points.some((p) => Math.abs(p.delta - at(p.t)) > DRIFT_FIT_TOL + EPS)) return null
+  return { at }
+}
+
+/**
+ * The move each pause-snapped start is expected to make when the source list drifts against the audio: the line
+ * (running offset plus drift rate) through the moves of the nearest drift anchors around it (DRIFT_NEIGHBOURS on each
+ * side, the chapter itself left out), read at its source start, when every one of those anchors lies within
+ * DRIFT_FIT_TOL of that line. Windows: both sides together, the anchors before alone and the anchors after alone (a list
+ * that is offset from a file joint on agrees with one side only); each needs DRIFT_MIN_ANCHORS, and the window the start
+ * fits best gives the expectation. Sets `expectedDelta` (seconds, against originalStart) on nearest-longest-pause and
+ * heading-lookback proposals that have one, and removes it from the rest. Scattered moves (pauses picked here and there)
+ * fit no line: the source start stays the reference.
+ *
+ * @param {SnapProposal[]} proposals - after the order pass, in chapter order; mutated
+ * @returns {SnapProposal[]}
+ */
+function driftExpectations(proposals) {
+  const anchors = proposals.filter(isDriftAnchor).map((p) => ({ index: p.index, t: p.originalStart, delta: p.proposedStart - p.originalStart }))
+  for (const proposal of proposals) {
+    delete proposal.expectedDelta
+    if (proposal.index === 0 || !isPauseMove(proposal)) continue
+    const before = anchors.filter((a) => a.index < proposal.index).slice(-DRIFT_NEIGHBOURS)
+    const after = anchors.filter((a) => a.index > proposal.index).slice(0, DRIFT_NEIGHBOURS)
+    const windows = [before, after]
+    if (before.length && after.length) windows.unshift([...before, ...after])
+    const delta = proposal.proposedStart - proposal.originalStart
+    let best = null
+    for (const window of windows) {
+      if (window.length < DRIFT_MIN_ANCHORS) continue
+      const line = driftLine(window)
+      if (!line) continue
+      const expected = line.at(proposal.originalStart)
+      const off = Math.abs(delta - expected)
+      if (!best || off < best.off - EPS) best = { expected, off }
+    }
+    if (best) proposal.expectedDelta = best.expected
+  }
+  return proposals
+}
+
+/**
+ * How far a moved start is from where it was expected: from the source start, or from the drift-corrected start
+ * (driftExpectations) when that is closer. A steady drift is the source list's error, not the start's.
+ *
+ * @param {SnapProposal & {expectedDelta?: number}} proposal
+ * @returns {number}
+ */
+function moveOffExpected(proposal) {
+  const delta = proposal.proposedStart - proposal.originalStart
+  if (!Number.isFinite(proposal.expectedDelta)) return Math.abs(delta)
+  return Math.min(Math.abs(delta), Math.abs(delta - proposal.expectedDelta))
+}
+
+/**
+ * @param {SnapProposal} proposal - after the order pass (and driftExpectations)
  * @returns {'high'|'medium'|'low'|'none'}
  */
 function confidenceFor(proposal) {
@@ -792,7 +897,8 @@ function confidenceFor(proposal) {
   if (!pause || (reason !== REASONS.INSIDE_PAUSE && reason !== REASONS.NEAREST_LONGEST_PAUSE && reason !== REASONS.HEADING_LOOKBACK)) return 'none'
 
   const duration = pause.end - pause.start
-  const absDelta = Math.abs(proposal.proposedStart - proposal.originalStart)
+  // measured against the drift-corrected start when the neighbours drift the same way
+  const absDelta = moveOffExpected(proposal)
 
   if (reason === REASONS.INSIDE_PAUSE) {
     if (duration >= LONG_PAUSE - EPS) return 'high'
@@ -866,6 +972,8 @@ function buildResponse({ libraryItemId, T, options, chapters, itemChapters, prop
       pause: pauseForApi(proposal.pause),
       reason: proposal.reason,
       confidence: proposal.confidence || 'none',
+      // the move the drifting source list predicts here (driftExpectations), when the neighbours agree on one
+      ...(Number.isFinite(proposal.expectedDelta) ? { expectedDelta: round3(proposal.expectedDelta) } : {}),
       trackIndex: trackIndexAt(timeline, proposal.proposedStart),
       speech: proposal.speech === undefined ? null : proposal.speech
     }
@@ -956,6 +1064,16 @@ module.exports = {
   snapOne,
   orderOk,
   resolveOrder,
+  DRIFT_NEIGHBOURS,
+  DRIFT_MIN_ANCHORS,
+  DRIFT_FIT_TOL,
+  DRIFT_MAX_RATE,
+  HIGH_DELTA,
+  LOW_DELTA,
+  isDriftAnchor,
+  driftLine,
+  driftExpectations,
+  moveOffExpected,
   confidenceFor,
   lowerConfidence,
   resolveTitle,

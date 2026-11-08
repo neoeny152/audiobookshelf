@@ -554,4 +554,57 @@ describe('chapterSnapRunner', () => {
       expect(result.chapters[2]).to.include({ reason: REASONS.INSIDE_PAUSE, proposedStart: 14272.15 })
     })
   })
+
+  describe('source list that drifts against the audio', () => {
+    // Like Half His Age: the list runs 0.05 % long, so every start is ~0.5 s later per 1000 s. The chapter breaks are
+    // 4 s pauses that end at the heading; a 1 s pause sits mid-sentence 2 s after each list start.
+    const DRIFT_T = 20000
+    const driftTimeline = chapterSnap.buildTimeline([{ duration: DRIFT_T, metadata: { path: '/books/drift/book.m4b' } }])
+    const breaks = [600, 2400, 4200, 6000, 7800, 9600, 11400, 13200, 15000, 16800, 18600]
+    const listStarts = [0, ...breaks.map((t) => t * 1.0005 - 0.6)]
+    const allPauses = [...breaks.map((t) => [t - 4, t]), ...listStarts.slice(1).map((t) => [t + 2, t + 3])].sort((a, b) => a[0] - b[0])
+    const detectFor =
+      (pauses) =>
+      async ({ startSec, durationSec }) => {
+        const lines = []
+        for (const [s, e] of pauses) {
+          const ls = s - startSec
+          const le = e - startSec
+          if (le <= 0 || ls >= durationSec) continue
+          lines.push(`[silencedetect @ 0x1] silence_start: ${Math.max(0, ls).toFixed(4)}`)
+          if (le <= durationSec) lines.push(`[silencedetect @ 0x1] silence_end: ${le.toFixed(4)} | silence_duration: ${(le - Math.max(0, ls)).toFixed(4)}`)
+        }
+        return { lines }
+      }
+    const chaptersAt = (starts) => starts.map((start, i) => ({ id: i, title: `Chapter ${i}`, start }))
+
+    it('rates the late starts by the drift of their neighbours, not by their distance from the list', async () => {
+      const result = await run({ timeline: driftTimeline, T: DRIFT_T, chapters: chaptersAt(listStarts), detect: detectFor(allPauses) })
+      const moved = result.chapters.slice(1)
+      // every start goes back onto the break pause (the first one already lies in it), up to 9.5 s before the list start
+      moved.slice(1).forEach((c, k) => expect(c.proposedStart, `chapter ${k + 2}`).to.be.closeTo(breaks[k + 1] - 0.25, 0.001))
+      expect(Math.min(...moved.map((c) => c.delta))).to.be.lessThan(-8.9)
+      expect(moved.filter((c) => Math.abs(c.delta) > chapterSnap.HIGH_DELTA).length).to.equal(5)
+      expect(moved.map((c) => c.confidence)).to.deep.equal(Array(moved.length).fill('high'))
+      moved.slice(1).forEach((c) => expect(Math.abs(c.delta - c.expectedDelta), `chapter ${c.index}`).to.be.lessThan(0.01))
+    })
+
+    it('keeps a start that breaks the drift at medium confidence', async () => {
+      // chapter 8's break pause is not there (a heading read without a pause), only a 1.5 s pause 5 s after the list start
+      const t8 = listStarts[8]
+      const pauses = [...allPauses.filter(([s, e]) => e !== breaks[7] && s !== t8 + 2), [t8 + 5, t8 + 6.5]].sort((a, b) => a[0] - b[0])
+      const result = await run({ timeline: driftTimeline, T: DRIFT_T, chapters: chaptersAt(listStarts), detect: detectFor(pauses) })
+      const c = result.chapters[8]
+      expect(c.reason).to.equal(REASONS.NEAREST_LONGEST_PAUSE)
+      expect(c.proposedStart).to.be.closeTo(t8 + 6.25, 0.001)
+      // its neighbours drift ~6 s the other way: the move fits neither the list nor the drift
+      expect(c.expectedDelta).to.be.closeTo(0.35 - 0.0005 * breaks[7], 0.05)
+      expect(c.confidence).to.equal('medium')
+      // no anchor is left out to make a line fit: next to the odd one, a start 7 s off the list is measured from the
+      // list again (only two anchors after it)
+      expect(result.chapters[9]).to.not.have.property('expectedDelta')
+      expect(result.chapters[9].confidence).to.equal('medium')
+      expect(result.chapters[7].confidence).to.equal('high')
+    })
+  })
 })
