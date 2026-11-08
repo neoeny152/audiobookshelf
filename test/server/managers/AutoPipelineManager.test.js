@@ -971,9 +971,9 @@ describe('AutoPipelineManager', () => {
         const li = await getItem(id)
         // leadSec before the end of the pause each heading follows
         expect(li.media.chapters.map((c) => c.start)).to.deep.equal([0, ...headingAt.slice(1).map((h) => h - 0.25)])
-        // the heading search replaced the plain check (no verify request, no second listen)
+        // the plain check first (one request), then the heading search for the starts it did not confirm
+        expect(speechClient.verify.callCount).to.equal(1)
         expect(speechClient.transcribe.called).to.equal(true)
-        expect(speechClient.verify.called).to.equal(false)
         expect(
           Logger.info
             .getCalls()
@@ -994,10 +994,15 @@ describe('AutoPipelineManager', () => {
         const speech = {}
         await manager.runSpeechCheck({ snap, timeline, speech })
         expect(Object.keys(speech)).to.have.members(['1', '2', '3', '4'])
-        expect(speech['2']).to.include({ headingAt: headingAt[2] + 0.05 })
+        // the plain verdict stays, the heading search's is kept beside it
+        expect(speech['2'].speech.heading).to.not.equal(true)
+        expect(speech['2'].locate).to.include({ headingAt: headingAt[2] + 0.05 })
         // stored verdicts are the next chunk's anchors
         expect(manager.locatedAnchors(snap, speech).map((a) => a.ref)).to.deep.equal(BOOK_STARTS.slice(1))
         const placed = await manager.placeLocated({ snap, speech, timeline, T })
+        // the located starts take the speech heard at their heading
+        expect(speech['2'].speech.heading).to.equal(true)
+        expect(speech['2'].plain.speech.heading).to.not.equal(true)
         const merged = manager.mergeSpeech(snap, speech, placed)
         expect(merged.chapters.slice(1).map((c) => [c.proposedStart, c.reason, c.confidence])).to.deep.equal(headingAt.slice(1).map((h) => [h - 0.25, 'heading-located', 'high']))
         expect(merged.proposedChapters.map((c) => c.start)).to.deep.equal([0, ...headingAt.slice(1).map((h) => h - 0.25)])
