@@ -509,13 +509,32 @@ function singularHeard(heard, want, k) {
 
 /** A title word may be heard as up to this many words, or several title words as one ("Dream House" / "Dreamhouse") */
 const JOIN_MAX = 3
+/** Words run together match with spelling tolerance only from this many letters, each part JOIN_PART_MIN or more */
+const JOIN_FUZZY_MIN_LENGTH = 8
+const JOIN_PART_MIN = 3
+
+/**
+ * Whether words run together (`parts`) are the word `other`: the same word, or a spelling variant of it (tokenMatch)
+ * when the joined word is long and made of real parts ("Sibylvan Antwerp" for "sybilvanantwerp"), so a name is not
+ * heard in a short word and the next ("Jane. It" is not "Janet", "Ken. It" not "Kent", "the ads" not "Thad").
+ *
+ * @param {string[]} parts
+ * @param {string} other
+ * @returns {boolean}
+ */
+function joinedMatch(parts, other) {
+  const joined = parts.join('')
+  if (joined === other) return true
+  if (joined.length < JOIN_FUZZY_MIN_LENGTH || parts.some((t) => t.length < JOIN_PART_MIN || TITLE_STOP.has(t))) return false
+  return tokenMatch(joined, other)
+}
 
 /**
  * How title word needle[k] is heard at hay[i]: as that word (tokenMatch, or its singular after the first title word:
  * singularHeard), as a number heard as a word of the same sound
  * (NUMBER_HOMOPHONES, not as the last title word), or as words run together or split up the
  * other way round ("Dreamhouse" for "Dream House", "customer service" for "customerservice", "bubble lating" for
- * "Bubblating"). Words with digits are never joined.
+ * "Bubblating"; see joinedMatch). Words with digits are never joined.
  *
  * @param {string[]} hay
  * @param {number} i
@@ -533,9 +552,9 @@ function wordMatches(hay, i, needle, k) {
   const alpha = (arr) => arr.every((t) => /^[a-z]+$/.test(t))
   for (let m = 2; m <= JOIN_MAX; m++) {
     const h = hay.slice(i, i + m)
-    if (h.length === m && alpha(h) && alpha([needle[k]]) && tokenMatch(h.join(''), needle[k])) out.push({ heard: m, title: 1 })
+    if (h.length === m && alpha(h) && alpha([needle[k]]) && joinedMatch(h, needle[k])) out.push({ heard: m, title: 1 })
     const t = needle.slice(k, k + m)
-    if (t.length === m && alpha(t) && alpha([hay[i]]) && tokenMatch(hay[i], t.join(''))) out.push({ heard: 1, title: m })
+    if (t.length === m && alpha(t) && alpha([hay[i]]) && joinedMatch(t, hay[i])) out.push({ heard: 1, title: m })
   }
   return out
 }

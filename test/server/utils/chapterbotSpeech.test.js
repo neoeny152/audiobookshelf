@@ -943,7 +943,13 @@ describe('chapterbotSpeech', () => {
         ['Pastor', 'Pester him all you like.'],
         ['Wells', 'Well, I suppose that settles it.'],
         ['Banks', 'Bank holidays were always quiet.'],
-        ['Brooks', 'Brook water ran cold over the stones.']
+        ['Brooks', 'Brook water ran cold over the stones.'],
+        // a short word run together with the next one (adversarial check of the joined-words rule)
+        ['Janet', 'Jane. It was late when we got home.'],
+        ['Janet', 'Jan. It was late when we got home.'],
+        ['Juliet', 'Julie. It was late when we got home.'],
+        ['Kent', 'Ken. It was late when we got home.'],
+        ['Thad', 'And then the ads was gone, she said.']
       ]
       for (const [title, after] of pairs) expect(assessSpeech(title, 'and that was that.', after).heading, `${title} / ${after}`).to.equal(false)
       // the same titles heard as themselves still count
