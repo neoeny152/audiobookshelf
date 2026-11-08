@@ -263,6 +263,32 @@ describe('unspokenHeadings', () => {
         expect(result.failing).to.deep.equal([{ index: 8, why: ['heading-not-heard'] }])
       })
 
+      it('a start moved inside the pause its source start already lay in is not off (I Who Have Never Known Men "Part 3")', () => {
+        // Parts 1..7 never read out; Part 3's Audible start 6108.216 is in the 6105.909-6110.922 gap, the snap put it at 6110.672
+        const parts = [
+          [0.139, 0.72],
+          [1.199, 2.545],
+          [2.456, 5.013],
+          [1.036, 2.081],
+          [0.654, 1.554],
+          [1.077, 2.774],
+          [0.878, 1.598]
+        ]
+        const chapters = [ch(0, 'Opening Credits', null, '')]
+        parts.forEach(([delta, pause], k) => {
+          const i = k + 1
+          const c = ch(i, `Part ${i}`, pause, `Prose of part ${i}, never announced, starts here.`, { delta, confidence: i === 1 ? 'low' : 'high' })
+          c.originalStart = c.pause.start + (i === 3 ? 2.307 : 0.2)
+          chapters.push(c)
+        })
+        const result = plan.evaluatePolicy({ source: 'aligned', snap: snapOf(chapters) })
+        // Part 1 (0.72 s after the credits, low confidence) stays flagged; the others are confirmed by the gap
+        expect(result.failing).to.deep.equal([{ index: 1, why: ['confidence-low', 'heading-not-heard'] }])
+        // the same move from a source start outside the pause is off by it
+        chapters[3].originalStart = chapters[3].pause.start - 1
+        expect(plan.evaluatePolicy({ source: 'aligned', snap: snapOf(chapters) }).headingsUnspoken).to.equal(null)
+      })
+
       it('too few moved starts give no offset', () => {
         expect(uh.familyOffset([{ delta: -2.1 }, { delta: -2.1 }, { delta: -2.1 }, { delta: 0 }])).to.equal(null)
       })

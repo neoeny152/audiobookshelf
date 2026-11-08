@@ -98,9 +98,19 @@ function familyOffset(chapters) {
   return close >= GAP_MIN_SHARE * moved.length ? m : null
 }
 
-/** How far the snap moved a start: against the list's offset or the measured drift when either explains the move */
+/** A source start this close to the pause the snap put it in is in that same silence */
+const SAME_PAUSE_SLACK_SEC = 0.3
+
+/**
+ * How far the snap moved a start: nothing when the source start already lay in the pause the start was put in (the
+ * same silence, so it plays the same: I Who Have Never Known Men's Part 3, 2.46 s further into a 5 s gap), else
+ * against the list's offset or the measured drift when either explains the move
+ */
 function moveOff(c, offset) {
   const d = Number(c.delta) || 0
+  const o = Number(c.originalStart)
+  const p = c.pause
+  if (p && Number.isFinite(o) && Number.isFinite(p.start) && Number.isFinite(p.end) && p.start - SAME_PAUSE_SLACK_SEC <= o && o <= p.end + SAME_PAUSE_SLACK_SEC) return 0
   let off = Math.abs(d)
   if (offset != null) off = Math.min(off, Math.abs(d - offset))
   if (Number.isFinite(c.expectedDelta)) off = Math.min(off, Math.abs(d - c.expectedDelta))
