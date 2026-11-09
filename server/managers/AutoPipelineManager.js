@@ -1714,8 +1714,9 @@ class AutoPipelineManager extends EventEmitter {
       // headings the narrator does not read: how many starts the chapter gap confirmed, and the headings read in their
       // place (offered in the chapter editor and the review, never applied)
       const unspoken = evaluation.headingsUnspoken ? { ...evaluation.headingsUnspoken, spokenTitles: evaluation.spokenTitles.length } : null
-      const base = { ...keep, current: kind, source, diffSec: source.diffSec ?? null, count: proposed.length, failing: evaluation.failing, blockers: evaluation.blockers, ...(retitled ? { retitled } : {}), ...(unspoken ? { headingsUnspoken: unspoken } : {}) }
+      const base = { ...keep, current: kind, source, diffSec: source.diffSec ?? null, count: proposed.length, failing: evaluation.failing, blockers: evaluation.blockers, ...(retitled ? { retitled } : {}), ...(unspoken ? { headingsUnspoken: unspoken } : {}), ...(evaluation.creditsConfirmed ? { creditsConfirmed: evaluation.creditsConfirmed } : {}) }
       if (unspoken) this.log(state, 'chapters', `headings not read by the narrator: ${unspoken.confirmed} starts confirmed by the chapter gap (${unspoken.families.map((f) => `"${f.key}"`).join(', ')})${unspoken.spokenTitles ? `; ${unspoken.spokenTitles} spoken headings offered as titles` : ''}`)
+      if (evaluation.creditsConfirmed) this.log(state, 'chapters', `front or back matter: ${evaluation.creditsConfirmed} starts confirmed by the closing credits heard right at them`)
       if (retitled) this.log(state, 'chapters', `titles from the speech: the list numbers are ${retitled.offset} ahead of the spoken ones; ${retitled.titles} titles changed, ${retitled.suggested} suggested for review`)
       this.log(state, 'chapters', `${evaluation.apply ? 'passes' : 'fails'} the apply policy (${merged.chapters.length} chapters, moved ${merged.stats?.moved ?? '?'}${summary ? `; ${summary}` : ''})`)
 

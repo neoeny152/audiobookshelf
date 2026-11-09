@@ -5,9 +5,68 @@ const Logger = require('../../../server/Logger')
 const chapterbotSpeech = require('../../../server/utils/chapterbotSpeech')
 const { ChapterbotError } = require('../../../server/utils/chapterbotClient')
 
-const { tokens, tokenMatch, isHeadingExpected, heardHeading, assessSpeech, createVerifier } = chapterbotSpeech
+const { tokens, tokenMatch, isHeadingExpected, heardHeading, assessSpeech, creditsAtStart, closingWordsAtStart, createVerifier } = chapterbotSpeech
 
 describe('chapterbotSpeech', () => {
+  describe('closing credits right at a back matter start (creditsAtStart, speech.credits)', () => {
+    // real clips from the library sweep (8 s before and 10 s after the start, as Whisper wrote them)
+    const confirmed = [
+      ['Heartless Sky', 'End Credits', 'The King may fall on the day the Hydra bellows in a spiteful palace.', 'This has been Zodiac Academy 7, Heartless Sky, written by Caroline Peckham and Suzanne Valenti, narrated by'],
+      ['Cursed Fates', 'End Credits', 'his eyes blossom like the shadows in my soul. Only you.', 'This has been Cursed Fates, Zodiac Academy Book 5, written by Caroline Peckham'],
+      ['Grim Tidings', 'Credits', "inevitability. I'll make a list. She whispers.", 'That was Grimt Hidings by B .K. Borsen. Read by Stephen Dexter and Angelina Raca. Produced by One Night Stand Studios.'],
+      ['The Island of Sea Women (a longer clip)', 'End Credits', 'Abreath, Abreath, Abreath', 'The Island of Sea Women, a novel, was written by Lisa See. Read by Jennifer Lim and Joy Osmanski.'],
+      ["My Husband's Wife", 'Additional Information', '.', 'The publisher of this audiobook does not authorize the use or reproduction of any part of this audiobook in any manner for the purpose of training artificial intelligence technologies or systems.'],
+      ['The Perfect Divorce (start after the last line)', 'End Credits', 'I say with a soft angelic smile.', 'This concludes the reading of The Perfect Divorce by Geneva Rose. Copyright 2025 by Geneva Rose.'],
+      ['Tomorrow, and Tomorrow, and Tomorrow (the narrator introduces herself)', 'End Credits', 'Sadie had handwritten the title. He would know her handwriting anywhere.', "This is Jennifer Kim. We hope you've enjoyed this unabridged production of Tomorrow and Tomorrow and Tomorrow."],
+      ['Bury Our Bones in the Midnight Soil', 'Closing Credits', 'alive and she is hungry.', 'Thank you for listening to this audio production of Bury Our Bones in the Midnight Soil by V.E. Schwab']
+    ]
+    for (const [name, title, before, after] of confirmed) {
+      it(`${name}: "${after.slice(0, 40)}..."`, () => {
+        expect(creditsAtStart(before, after)).to.equal(true)
+        expect(assessSpeech(title, before, after)).to.include({ expected: false, heading: false, credits: true })
+      })
+    }
+
+    it('the kind of closing words: the credits or the notice on training AI', () => {
+      expect(closingWordsAtStart('This has been a Hachette Audio production of Memory Legion.')).to.equal('credits')
+      expect(closingWordsAtStart('The publisher of this audiobook does not authorize the use or reproduction of any part')).to.equal('notice')
+      expect(closingWordsAtStart('')).to.equal(null)
+    })
+
+    const notConfirmed = [
+      // the start is in the book's last sentence: the credits come later in the clip
+      ['The Perfect Divorce (start mid-sentence)', 'End Credits', "poetic. I don't have a choice Caroline. It's just who I am. I say", 'with a soft angelic smile. This concludes the reading of The Perfect Divorce'],
+      // the credits began before the start (late, inside them)
+      ['The Goldfinch (late)', 'End Credits', 'and the next. This has been an Hashet Audio Production of', 'The Gold Finch. Written by Donna Tartt. Read by David Pitou. Produced and directed by Cheryl Smith.'],
+      ['Heartless Sky (late, after the opener)', 'End Credits', 'This has been Zodiac Academy 7, Heartless Sky,', 'written by Caroline Peckham and Suzanne Valenti, narrated by Bridget Bordeaux and Jake Bordeaux.'],
+      ['the notice (late, inside it)', 'Additional Information', 'The publisher of this audiobook does not authorize the use or reproduction', 'of any part of this audiobook in any manner for the purpose of training artificial intelligence technologies or systems.'],
+      // something else is said first (Whisper's "Thanks for watching." over music, or the story)
+      ['The Martian', 'End Credits', 'Then I went out back to look at the stars.', 'Thanks for watching. This has been an audible studios production of The Martian, written by Andy Weir, performed'],
+      ['Queen of Shadows (the last words of the book)', 'End Credits', 'Then she stepped beyond the stone. And at long last, Aylin Ash River Galithinius.', 'was home.'],
+      // a name alone is no credits
+      ['Uncultured', 'End Credits', 'And we get to write the end of this story.', 'This is Daniela Mess...'],
+      // an opener without a credit is the story ("That was...")
+      ['a story line', 'End Credits', 'She closed the door.', 'That was the last time I saw him. I never went back to the house on the hill.'],
+      // "written by" alone: a story line ("a newspaper article written by my wife"), or a clip cut off after it
+      ['a story line with "written by"', 'End Credits', 'There is no note. No explanation.', 'Just a crumpled newspaper article written by my wife.'],
+      ['The Island of Sea Women (the clip ends after "written by")', 'End Credits', 'Abreath, Abreath, Abreath', 'The Island of Sea Women, a novel, was written by Lisa Se-'],
+      // "That was" and "listening to" in the story
+      ['The Green Mile ("That was my night off")', 'End Credits', 'There was really nothing left to say.', 'That was my night off. I sat in the living room of our little house smoking cigarettes, listening to the radio and'],
+      ['nothing heard (Orbital)', 'End Credits', 'woodwind rainforest trance of a wild and lilting world.', ''],
+      ['a dedication', 'Dedication', 'Borson. Read by Stephen Dexter and Angelina Raca.', 'for the ones who feel trapped in the shadows. Chapter 1 Darcy']
+    ]
+    for (const [name, title, before, after] of notConfirmed) {
+      it(`not at the start: ${name}`, () => {
+        expect(assessSpeech(title, before, after)).to.not.have.property('credits')
+      })
+    }
+
+    it('a chapter heading title is never confirmed by credits (it expects its heading)', () => {
+      const speech = assessSpeech('Chapter 65', 'It is a promise I can keep.', 'We hope you have enjoyed this Brilliance audio production. Performance copyright 2025.')
+      expect(speech).to.include({ expected: true }).and.not.have.property('credits')
+    })
+  })
+
   describe('tokens (build-chapters.ps1 Tokens)', () => {
     it('normalises number words, roman numerals, leading zeros and apostrophes', () => {
       expect(tokens('Chapter Twelve.')).to.deep.equal(['chapter', '12'])
@@ -486,7 +545,8 @@ describe('chapterbotSpeech', () => {
         before: 'visit joinraisingreaders.com. Let us keep reading.',
         after: 'This has been a Hachette audio production of The Knave and the Moon.',
         expected: { heading: false },
-        headingExpected: false
+        headingExpected: false,
+        credits: true
       },
       {
         name: 'a section that sounds like the credits is back matter whatever its title',
@@ -494,7 +554,8 @@ describe('chapterbotSpeech', () => {
         before: 'and that was the end.',
         after: 'This has been a Macmillan Audio production. Copyright 2024.',
         expected: { heading: false },
-        headingExpected: false
+        headingExpected: false,
+        credits: true
       },
       {
         name: 'credits speech never makes a chapter heading title back matter',
@@ -721,7 +782,8 @@ describe('chapterbotSpeech', () => {
         before: '',
         after: 'The publisher of this audiobook does not authorize the use or reproduction of any part of this audiobook in any manner for the purpose of training artificial intelligence',
         expected: { heading: false },
-        headingExpected: false
+        headingExpected: false,
+        credits: true
       },
       {
         name: 'nothing heard',
@@ -735,7 +797,8 @@ describe('chapterbotSpeech', () => {
     for (const f of fixtures) {
       it(f.name, () => {
         const speech = assessSpeech(f.title, f.before, f.after)
-        expect(speech).to.have.keys(['before', 'after', 'heading', 'late', 'early', 'heard', 'expected'])
+        // credits: only where the closing credits begin right at the start (creditsAtStart)
+        expect(speech).to.have.keys(['before', 'after', 'heading', 'late', 'early', 'heard', 'expected', ...(f.credits ? ['credits'] : [])])
         expect(speech.expected).to.equal(f.headingExpected ?? true)
         expect(speech).to.include(f.expected)
         expect(speech.before).to.equal(f.before)

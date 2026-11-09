@@ -11,8 +11,9 @@
  *
  * Only titles whose words would be read out are searched: a heading title ("Chapter 12", "Part II", "Prologue"), a bare
  * number ("One", read out alone between pauses) or a named title of at least two words, and never front or back matter
- * (isHeadingExpected). Anything else gets the plain
- * verdict from the same transcript. A found heading moves the start to `leadSec` before the heading word (or half
+ * (isHeadingExpected). A credits section ("End Credits", "Credits") has its closing words searched instead, in the
+ * first window ("This has been...", "This concludes the reading of...", see creditsStart): they are its heading.
+ * Anything else gets the plain verdict from the same transcript. A found heading moves the start to `leadSec` before the heading word (or half
  * the gap to the previous word when that is shorter); chapterSnapRunner then puts it on the pause before the word.
  *
  * A heading read right before the start: the list puts some starts in the gap after their heading, when the narrator
@@ -160,6 +161,50 @@ function headingJustBefore(words, key, start) {
   if (!lastBefore) return null
   const hit = findHeadings(toks, key).find((h) => h.word === lastBefore.word)
   return hit && start - hit.start <= FIRST_BEFORE ? hit : null
+}
+
+/** A section named for the credits ("End Credits", "Credits", "Closing Credits"): its closing words are searched */
+const CREDITS_TITLE_RE = /\bcredits?\b/i
+/** Words of a transcript window read as the clip after (or before) a sentence start, as the plain check's clips */
+const CREDITS_CLIP_WORDS = 30
+
+function isCreditsTitle(title) {
+  return CREDITS_TITLE_RE.test(String(title || '')) && !speech.isHeadingExpected(title)
+}
+
+/**
+ * Where the closing credits begin in a transcript window, for a credits section (isCreditsTitle), which has no heading
+ * to search: the first word of a sentence that the credits open (chapterbotSpeech.creditsAtStart on the words from it
+ * on and the words before it: "This has been...", "This concludes the reading of...", with none of the credits before
+ * it). A start in the middle of the book's last sentence ("I say | with a soft angelic smile. This concludes the reading
+ * of The Perfect Divorce") or inside the credits ("This has been a Hachette Audio production of | The Goldfinch.") moves
+ * to it. The one nearest `center` when there are several, between `lo` and `hi`.
+ *
+ * @param {[number, number, string][]} words
+ * @param {number} lo
+ * @param {number} hi
+ * @param {number} center
+ * @returns {{start: number, word: number}|null}
+ */
+function creditsStart(words, lo, hi, center) {
+  let best = null
+  for (let k = 0; k < words.length; k++) {
+    // a sentence starts at the window's first word or after a word that ends one
+    if (k > 0 && !/[.!?]["'”’)]*$/.test(String(words[k - 1][2]).trim())) continue
+    const at = words[k][0]
+    if (at < lo || at > hi) continue
+    const before = words
+      .slice(Math.max(0, k - CREDITS_CLIP_WORDS), k)
+      .map((w) => String(w[2]).trim())
+      .join(' ')
+    const after = words
+      .slice(k, k + CREDITS_CLIP_WORDS)
+      .map((w) => String(w[2]).trim())
+      .join(' ')
+    if (!speech.creditsAtStart(before, after)) continue
+    if (!best || Math.abs(at - center) < Math.abs(best.start - center)) best = { start: at, word: k }
+  }
+  return best
 }
 
 /**
@@ -371,6 +416,15 @@ function createLocator({ titles, skipReasons = new Set(), leadSec = 0.25, cacheK
             const tail = tailKey(title)
             const atStart = tail ? clipsAround(words, p.proposedStart) : null
             if (tail && !speech.assessSpeech(title, atStart.before, atStart.after).heading) hit = headingJustBefore(words, tail, p.proposedStart)
+            // a credits section: where its closing words begin (creditsStart), in the first window only
+            if (!hit && isCreditsTitle(title)) {
+              hit = creditsStart(words, firstFrom, firstTo, center)
+              // the credits heard right at the start settle it: not moved to a prediction from the headings around it
+              if (!hit) {
+                const plainAtStart = clipsAround(words, p.proposedStart)
+                settled = speech.creditsAtStart(plainAtStart.before, plainAtStart.after)
+              }
+            }
           }
           if (search) {
             const pick = (ws, lo, hi) => {
@@ -511,6 +565,8 @@ module.exports = {
   PREDICT_MIN_MOVE,
   timedTokens,
   searchKey,
+  isCreditsTitle,
+  creditsStart,
   tailKey,
   headingJustBefore,
   findHeadings,

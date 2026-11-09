@@ -563,11 +563,15 @@ function applyRetitle(snap, T) {
  * (unspokenHeadings.findUnspokenHeadings; `headingsUnspoken` says how many). The headings read in their place are
  * returned as `spokenTitles`, to offer, never applied.
  *
+ * Front and back matter has no heading to hear. Where its closing credits begin right at the start (speech.credits, see
+ * chapterbotSpeech.creditsAtStart), the start is confirmed by them as a chapter start is by its heading, whatever its
+ * snap confidence; `creditsConfirmed` (only when there are any) says how many starts below high confidence that confirmed.
+ *
  * @param {Object} params
  * @param {string} params.source - 'aligned' | 'near' | 'scanner'
  * @param {Object} params.snap - merged snap response (chapters with confidence, reason, speech)
  * @param {string[]} [params.extra] - more global blockers (e.g. 'user-edited')
- * @returns {{apply: boolean, blockers: string[], failing: {index: number, why: string[]}[], headingsUnspoken: {confirmed: number, families: Object[]}|null, spokenTitles: {index: number, title: string}[]}}
+ * @returns {{apply: boolean, blockers: string[], failing: {index: number, why: string[]}[], headingsUnspoken: {confirmed: number, families: Object[]}|null, spokenTitles: {index: number, title: string}[], creditsConfirmed?: number}}
  */
 function evaluatePolicy({ source, snap, extra = [] }) {
   const blockers = [...extra]
@@ -587,6 +591,11 @@ function evaluatePolicy({ source, snap, extra = [] }) {
   // are confirmed by it, see unspokenHeadings.findUnspokenHeadings
   const unspoken = unspokenHeadings.findUnspokenHeadings(snap.chapters, { headingConfirmed: (c) => titleFromSpeech(c) || (titlesDiffer && headingAtStart(c)) })
   const byGap = (c) => unspoken.confirmed.has(c.index)
+  // front or back matter whose closing credits begin right at the start (chapterbotSpeech.creditsAtStart: "This has been
+  // Heartless Sky, written by...", nothing said between the start and them, none of them before it): the credits are
+  // what a heading heard at its start is for a chapter, so the start is confirmed whatever the pause it was placed on
+  const byCredits = (c) => c.speech?.credits === true && c.speech.expected === false && !c.speech.late && !c.speech.early
+  let creditsConfirmed = 0
 
   const failing = []
   for (const c of snap.chapters) {
@@ -594,7 +603,10 @@ function evaluatePolicy({ source, snap, extra = [] }) {
     if (c.reason === 'not-analysed') why.push('not-analysed')
     if (c.reason === 'analysis-failed') why.push('analysis-failed')
     if (c.index > 0) {
-      if (c.confidence !== 'high') why.push(`confidence-${c.confidence || 'none'}`)
+      if (c.confidence !== 'high') {
+        if (byCredits(c)) creditsConfirmed++
+        else why.push(`confidence-${c.confidence || 'none'}`)
+      }
       const s = c.speech
       if (!s) why.push('no-speech-check')
       else {
@@ -610,7 +622,7 @@ function evaluatePolicy({ source, snap, extra = [] }) {
   const headingsUnspoken = unspoken.confirmed.size
     ? { confirmed: unspoken.confirmed.size, families: unspoken.families.filter((f) => f.accepted).map((f) => ({ key: f.key, kind: f.kind, members: f.members, confirmed: f.confirmed })) }
     : null
-  return { apply: !blockers.length && !failing.length, blockers, failing, headingsUnspoken, spokenTitles: unspoken.spokenTitles }
+  return { apply: !blockers.length && !failing.length, blockers, failing, headingsUnspoken, spokenTitles: unspoken.spokenTitles, ...(creditsConfirmed ? { creditsConfirmed } : {}) }
 }
 
 /**

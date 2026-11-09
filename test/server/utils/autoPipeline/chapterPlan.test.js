@@ -239,6 +239,35 @@ describe('autoPipeline chapterPlan', () => {
       expect(plan.evaluatePolicy({ source: 'aligned', snap: named }).failing).to.have.length(4)
       expect(plan.hasPlaceholderTitles([{ title: 'Chapter 1' }, { title: 'Chapter 2' }, { title: 'Prologue' }])).to.equal(false)
     })
+
+    describe('back matter confirmed by its closing credits (speech.credits)', () => {
+      const credits = (over = {}) => speech({ heading: false, expected: false, credits: true, ...over })
+      const book = (last) => snap([{ title: 'Opening Credits' }, { title: 'Chapter 1' }, { title: 'Chapter 2' }, { title: 'End Credits', ...last }])
+
+      it('Heartless Sky: an End Credits start placed from the headings around it (medium) opens with "This has been..."', () => {
+        const result = plan.evaluatePolicy({ source: 'aligned', snap: book({ reason: 'aligned-to-headings', confidence: 'medium', speech: credits() }) })
+        expect(result).to.deep.equal({ apply: true, blockers: [], failing: [], headingsUnspoken: null, spokenTitles: [], creditsConfirmed: 1 })
+      })
+
+      it('The Island of Sea Women / a pauseless start: low or no confidence too (nothing is said between it and the credits)', () => {
+        expect(plan.evaluatePolicy({ source: 'aligned', snap: book({ confidence: 'low', speech: credits() }) })).to.include({ apply: true, creditsConfirmed: 1 })
+        expect(plan.evaluatePolicy({ source: 'aligned', snap: book({ reason: 'no-pause-in-window', confidence: 'none', speech: credits() }) })).to.include({ apply: true, creditsConfirmed: 1 })
+      })
+
+      it('nothing heard (Orbital), LATE or EARLY, or an expected heading: still to review', () => {
+        const why = (last) => plan.evaluatePolicy({ source: 'aligned', snap: book({ confidence: 'medium', ...last }) }).failing.map((f) => f.why)
+        expect(why({ speech: speech({ heading: false, expected: false }) })).to.deep.equal([['confidence-medium']])
+        expect(why({ speech: credits({ late: true }) })).to.deep.equal([['confidence-medium', 'late']])
+        expect(why({ speech: credits({ early: true }) })).to.deep.equal([['confidence-medium', 'early']])
+        // a chapter heading title is never back matter, whatever its speech says
+        expect(why({ title: 'Chapter 3', speech: credits({ expected: true }) })).to.deep.equal([['confidence-medium', 'heading-not-heard']])
+      })
+
+      it('a near source still goes to review (near lists stay a spot check)', () => {
+        const result = plan.evaluatePolicy({ source: 'near', snap: book({ reason: 'aligned-to-headings', confidence: 'medium', speech: credits() }) })
+        expect(result).to.deep.include({ apply: false, blockers: ['source-near'], failing: [] })
+      })
+    })
   })
 
   describe('titles from the speech (retitleFromSpeech, applyRetitle)', () => {

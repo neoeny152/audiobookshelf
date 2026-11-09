@@ -748,6 +748,93 @@ function words(s) {
  */
 const CREDITS_SPEECH_RE = /\b(this has been an? [a-z ]{0,40}production|you('ve| have) been listening|audio production of|is available in print|visit [a-z0-9.]+\.com|does not authori[sz]e the use or reproduction|for the purpose of training artificial intelligence)\b/i
 
+/**
+ * Closing credits read out where a back matter section starts. The section has no heading, so its first words are what
+ * the heading is for a chapter: "This has been Zodiac Academy 7, Heartless Sky, written by...", "This concludes the
+ * reading of The Perfect Divorce", "That was Grim Tidings by B.K. Borsen. Read by...", "We hope you have enjoyed this
+ * unabridged production of...", "The Island of Sea Women, a novel, was written by Lisa See. Read by...", or the
+ * publisher's notice on training AI ("The publisher of this audiobook does not authorize the use or reproduction...").
+ *
+ * An opener ("This has been", "That was", ...) only counts with a credit in the first CREDITS_LEAD_WORDS words ("read
+ * by", "production", "reading of"...), so the last lines of a story ("That was my night off. I sat ... listening to the
+ * radio") are not credits; nor is a "written by" alone ("a newspaper article written by my wife"): it needs another
+ * credit after it.
+ */
+const CREDITS_OPENER_RE = /^(?:this has been|this concludes|that (?:was|has been)|you(?:'ve| have) been listening to|thank you for listening to|thanks for listening to|(?:we|i) hope you(?:'ve| have) enjoyed|this audiobook is over)\b/
+const CREDITS_OPENER_ANY_RE = /\b(?:this has been|this concludes|that (?:was|has been)|you(?:'ve| have) been listening to|thank you for listening to|thanks for listening to|(?:we|i) hope you(?:'ve| have) enjoyed|this audiobook is over)\b/
+const CREDITS_MARKER_RE = /\b(?:(?:written|read|narrated|performed|produced|directed) by|production|audiobook|audio book|reading of|unabridged|copyright)\b/
+/** Credits in the first sentence itself, wherever they start in it ("We hope you have enjoyed this <publisher> audio production") */
+const CREDITS_SENTENCE_RE = /\b(?:audio production|production of|you(?:'ve| have) been listening to)\b/
+/** "<Title>, a novel, was written by ..." in the first sentence, with another credit after it in the lead */
+const CREDITS_WRITTEN_BY_RE = /\bwritten by\b/
+const CREDITS_SECOND_RE = /\b(?:(?:read|narrated|performed|produced|directed) by|production|audiobook|copyright|unabridged)\b/
+const CREDITS_LEAD_WORDS = 25
+/** The credits read out before the start: they began earlier (the start is late, inside them) */
+const CREDITS_BEFORE_RE = /\b(?:(?:written|read|narrated|performed|produced|directed) by|production|you(?:'ve| have) been listening|this has been|this concludes|hope you(?:'ve| have) enjoyed)\b/
+const CREDITS_BEFORE_WORDS = 15
+/** The publisher's notice on training AI: its first words, and any of it (heard before the start: the start is late) */
+const NOTICE_START_RE = /\bdoes not authori[sz]e the use or reproduction\b/
+const NOTICE_ANY_RE = /\b(?:publisher of this audiobook|does not authori[sz]e the use|reproduction of any part of this audiobook|training artificial intelligence)\b/
+/** A narrator introducing themselves before the credits: "This is Jennifer Kim. We hope you've enjoyed..." */
+const NARRATOR_INTRO_RE = /^this is(?: [^\s]+){1,4}$/
+
+/** Lower case sentences of a transcript (Whisper's punctuation) */
+function creditSentences(text) {
+  return String(text || '')
+    .replace(/[’‘]/g, "'")
+    .toLowerCase()
+    .split(/(?<=[.!?])\s+/)
+    .map((s) => s.replace(/^[^a-z0-9]+/, '').trim())
+    .filter(Boolean)
+}
+
+/**
+ * Which kind of closing words open this transcript, or null: 'credits' (the narrator's or publisher's credits, see
+ * CREDITS_OPENER_RE) or 'notice' (the notice on training AI). Only from the first sentence on (after a narrator's "This
+ * is <name>."), never further in: a clip that starts with the last words of the story is not at the credits.
+ *
+ * @param {string} text - transcript of the clip after a start
+ * @returns {'credits'|'notice'|null}
+ */
+function closingWordsAtStart(text) {
+  const ss = creditSentences(text)
+  if (!ss.length) return null
+  const from = ss.length > 1 && NARRATOR_INTRO_RE.test(ss[0].replace(/[.!?,]+$/, '')) ? 1 : 0
+  const first = ss[from]
+  if (NOTICE_START_RE.test(first)) return 'notice'
+  const lead = words(ss.slice(from).join(' ')).slice(0, CREDITS_LEAD_WORDS).join(' ')
+  if (CREDITS_OPENER_RE.test(first) && CREDITS_MARKER_RE.test(lead)) return 'credits'
+  // a credit later in the first sentence: not when an opener comes before it there, which is where the credits begin
+  // (Whisper left out the full stop: "Only you this has been Cursed Fates, ..., written by")
+  let marker = first.search(CREDITS_SENTENCE_RE)
+  if (marker < 0) {
+    const writtenBy = first.search(CREDITS_WRITTEN_BY_RE)
+    const rest = lead.slice(lead.search(CREDITS_WRITTEN_BY_RE) + 'written by'.length)
+    if (writtenBy >= 0 && CREDITS_SECOND_RE.test(rest)) marker = writtenBy
+  }
+  if (marker < 0) return null
+  const opener = first.search(CREDITS_OPENER_ANY_RE)
+  return opener > 0 && opener < marker ? null : 'credits'
+}
+
+/**
+ * The closing credits (or the notice on training AI) begin right at this start: they open the clip after it
+ * (closingWordsAtStart) and none of them is heard at the end of the clip before it (where they would have begun
+ * earlier, the start being late inside them: "...This has been a Hachette Audio production of | The Goldfinch. Written
+ * by Donna Tartt."). Nothing is said between the start and the credits, so the start sits in the gap between what came
+ * before and the credits, as a heading heard right at a chapter start says.
+ *
+ * @param {string} before - transcript of the clip before the start
+ * @param {string} after - transcript of the clip after the start
+ * @returns {boolean}
+ */
+function creditsAtStart(before, after) {
+  const kind = closingWordsAtStart(after)
+  if (!kind) return false
+  const tail = words(creditSentences(before).join(' ')).slice(-CREDITS_BEFORE_WORDS).join(' ')
+  return !(kind === 'notice' ? NOTICE_ANY_RE : CREDITS_BEFORE_RE).test(tail)
+}
+
 /** A part name before the chapter heading of a composite title ("The Joust - Chapter 5: My Queen") */
 const COMPOSITE_RE = /^\s*(.*?\S)\s*(?:[-–—:,;]\s*)+(chapter\s+\S+.*)$/i
 /** The part name is heard when it starts within this many words of the clip */
@@ -932,8 +1019,11 @@ function assessSpeech(title, before, after) {
   const expected = isHeadingExpected(title) && !(CREDITS_SPEECH_RE.test(`${after} `) && !isHeadingTitle && !/^\s*\d/.test(String(title || '')))
   // a number alone at a front or back matter start is more likely "To my..." heard as "2." than a chapter number
   const heard = late || early ? null : heardHeading(after, { bare: expected })
+  // front or back matter whose closing credits begin right at the start (creditsAtStart): what a heard heading is for
+  // a chapter. Only set when true, so clients and stored verdicts that predate it read the same.
+  const credits = !expected && !late && !early && !heard && creditsAtStart(before, after)
 
-  return { before: before.slice(0, MAX_TEXT), after: after.slice(0, MAX_TEXT), heading, late, early, heard, expected }
+  return { before: before.slice(0, MAX_TEXT), after: after.slice(0, MAX_TEXT), heading, late, early, heard, expected, ...(credits ? { credits: true } : {}) }
 }
 
 /** Words of the before clip that anchor a context clip (textAfterAnchor) */
@@ -1062,6 +1152,8 @@ module.exports = {
   tokenMatch,
   isHeadingExpected,
   heardHeading,
+  closingWordsAtStart,
+  creditsAtStart,
   assessSpeech,
   textAfterAnchor,
   createVerifier

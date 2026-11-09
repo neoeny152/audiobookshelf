@@ -4,7 +4,7 @@ const sinon = require('sinon')
 const Logger = require('../../../server/Logger')
 const chapterSnap = require('../../../server/utils/chapterSnap')
 const chapterSnapRunner = require('../../../server/utils/chapterSnapRunner')
-const { LADDER, LADDER_GIVE_UP, timedTokens, searchKey, tailKey, headingJustBefore, findHeadings, startBefore, mergeWords, createLocator, _anchorCache } = require('../../../server/utils/chapterLocate')
+const { LADDER, LADDER_GIVE_UP, timedTokens, searchKey, tailKey, headingJustBefore, findHeadings, startBefore, mergeWords, isCreditsTitle, creditsStart, createLocator, _anchorCache } = require('../../../server/utils/chapterLocate')
 
 /** Words for a book where chapter k's heading is spoken at headings[k]: filler every second, the heading two words */
 function bookWords(headings) {
@@ -738,6 +738,78 @@ describe('chapterLocate', () => {
       const { verdicts } = await createLocator({ titles: ['Alice: Died 2019', 'Chapter 1'], client: fakeClient(words) }).verify({ proposals: proposals([[1, 8341.8]]), timeline: longTimeline, signal: null })
       expect(verdicts[0]).to.not.have.property('start')
       expect(verdicts[0].speech).to.include({ heading: true })
+    })
+  })
+
+  describe('a credits section: its closing words are its heading (creditsStart)', () => {
+    const bookTimeline = chapterSnap.buildTimeline([{ duration: 120000, metadata: { path: '/books/b/book.mp3' } }])
+    const proposal = (index, start, over = {}) => Object.freeze({ index, originalStart: start, proposedStart: start, reason: 'aligned-to-headings', confidence: 'medium', pause: null, ...over })
+    const line = (from, text, step = 0.3) => text.split(' ').map((w, k) => [Math.round((from + k * step) * 1000) / 1000, Math.round((from + k * step + step * 0.9) * 1000) / 1000, w])
+    // The Perfect Divorce: the predicted start fell into the book's last sentence ("I say | with a soft angelic smile.")
+    const perfectDivorce = [...line(34010.0, "poetic. I don't have a choice Caroline. It's just who I am. I say"), ...line(34015.5, 'with a soft angelic smile.'), ...line(34019.5, 'This concludes the reading of The Perfect Divorce by Geneva Rose. Copyright 2025 by Geneva Rose.')]
+    // The Goldfinch: the Audible start is inside the credits, after "This has been a Hachette Audio production of"
+    const goldfinch = [...line(116598.0, 'and the next.'), ...line(116603.0, 'This has been an Hachette Audio Production of'), ...line(116606.5, 'The Goldfinch. Written by Donna Tartt. Read by David Pitou. Produced and directed by Cheryl Smith.')]
+    // Cursed Fates: the credits right after the last line of the book, where the start already is
+    const cursedFates = (lastWord = 'you.') => [...line(94676.0, `his eyes blossom like the shadows in my soul. Only ${lastWord}`), ...line(94681.6, 'This has been Cursed Fates, Zodiac Academy Book 5, written by Caroline Peckham and Susanne Valenti.')]
+
+    it('isCreditsTitle: a back matter title naming the credits', () => {
+      expect(isCreditsTitle('End Credits')).to.equal(true)
+      expect(isCreditsTitle('Credits')).to.equal(true)
+      expect(isCreditsTitle('Closing Credits')).to.equal(true)
+      expect(isCreditsTitle('Acknowledgments')).to.equal(false)
+      expect(isCreditsTitle('Chapter 12: Credits')).to.equal(false)
+    })
+
+    it('creditsStart: the first word of the sentence the credits open, not a later credits line or the story', () => {
+      expect(creditsStart(perfectDivorce, 34000, 34040, 34015)).to.include({ start: 34019.5 })
+      expect(creditsStart(goldfinch, 116590, 116620, 116606)).to.include({ start: 116603 })
+      // the story only
+      expect(creditsStart(line(5000, 'She closed the door. That was the last time I saw him. I never went back.'), 4990, 5020, 5005)).to.equal(null)
+    })
+
+    it('The Perfect Divorce: a start in the last sentence moves to just before "This concludes the reading of..."', async () => {
+      const client = fakeClient(perfectDivorce)
+      const { verdicts } = await createLocator({ titles: ['Opening Credits', 'End Credits'], client }).verify({ proposals: Object.freeze([proposal(1, 34015.2)]), timeline: bookTimeline, signal: null })
+      expect(verdicts[0].headingAt).to.equal(34019.5)
+      expect(verdicts[0].start).to.be.closeTo(34019.25, 1e-9)
+      expect(verdicts[0].speech).to.include({ expected: false, credits: true, located: true })
+      expect(verdicts[0]).to.not.have.property('predicted')
+      // the first window only
+      expect(client.transcribe.callCount).to.equal(1)
+    })
+
+    it('The Goldfinch: a start inside the credits moves back to where they begin', async () => {
+      const { verdicts } = await createLocator({ titles: ['Opening Credits', 'End Credits'], client: fakeClient(goldfinch) }).verify({ proposals: Object.freeze([proposal(1, 116606.0, { reason: 'no-pause-in-window', confidence: 'none' })]), timeline: bookTimeline, signal: null })
+      expect(verdicts[0].start).to.be.closeTo(116602.75, 1e-9)
+      expect(verdicts[0].speech).to.include({ credits: true, located: true })
+    })
+
+    it('Cursed Fates: credits right at the start confirm it there, not moved to the prediction from the headings around it', async () => {
+      // the headings found before put the list 30 s early: a prediction would move the start
+      const seedAnchors = [{ ref: 90000, found: 90030 }]
+      const { verdicts } = await createLocator({ titles: ['Opening Credits', 'End Credits'], client: fakeClient(cursedFates()), seedAnchors }).verify({ proposals: Object.freeze([proposal(1, 94681.261, { originalStart: 94648.733 })]), timeline: bookTimeline, signal: null })
+      expect(verdicts[0]).to.not.have.property('predicted')
+      expect(verdicts[0].start).to.be.closeTo(94681.35, 1e-9)
+      expect(verdicts[0].speech).to.include({ credits: true }).and.not.have.property('located')
+    })
+
+    it('credits heard at the start that open no sentence of the transcript still settle it (no prediction)', async () => {
+      const seedAnchors = [{ ref: 90000, found: 90030 }]
+      const { verdicts } = await createLocator({ titles: ['Opening Credits', 'End Credits'], client: fakeClient(cursedFates('you')), seedAnchors }).verify({ proposals: Object.freeze([proposal(1, 94681.261, { originalStart: 94648.733 })]), timeline: bookTimeline, signal: null })
+      expect(verdicts[0]).to.not.have.property('start')
+      expect(verdicts[0].speech).to.include({ credits: true })
+    })
+
+    it('another back matter title is not searched: it is predicted from the headings around it as before', async () => {
+      const seedAnchors = [{ ref: 90000, found: 90030 }]
+      const { verdicts } = await createLocator({ titles: ['Opening Credits', 'Acknowledgments'], client: fakeClient(cursedFates()), seedAnchors }).verify({ proposals: Object.freeze([proposal(1, 94681.261, { originalStart: 94648.733 })]), timeline: bookTimeline, signal: null })
+      expect(verdicts[0]).to.include({ predicted: true })
+    })
+
+    it('a credits section with no credits in the window is not moved', async () => {
+      const { verdicts } = await createLocator({ titles: ['Opening Credits', 'End Credits'], client: fakeClient(line(5000, 'She closed the door. That was the last time I saw him. I never went back.')) }).verify({ proposals: Object.freeze([proposal(1, 5004)]), timeline: bookTimeline, signal: null })
+      expect(verdicts[0]).to.not.have.property('start')
+      expect(verdicts[0].speech).to.not.have.property('credits')
     })
   })
 })
