@@ -934,13 +934,44 @@ describe('AutoPipelineManager', () => {
       expect(error.status).to.equal(409)
     })
 
-    it('without a usable Audible source and without scanner chapters it needs review', async () => {
+    it("without a usable Audible source a clearly bad chapter is replaced by the files' chapters, through review only", async () => {
       bookFinder.chapters = audibleChapters({ runtimeMs: (T + 120) * 1000 })
       const id = await createItem({ asin: ASIN, chapters: [{ id: 0, title: 'part0', start: 0, end: T }] })
       // one embedded chapter in one file is what the scanner makes; here there are 4 files, so it is a user chapter that is clearly bad
       await addItems([id])
       await runAll()
       expect(stateOf(id).status).to.equal('needs-review')
+      // the files' four chapters are checked instead of "no chapter source"; a person's list is never replaced unreviewed
+      expect(stateOf(id).chapters.source).to.include({ kind: 'scanner', fallbackFrom: 'mismatch', own: 'files' })
+      expect(stateOf(id).chapters.blockers).to.include.members(['user-edited', 'current-one-chapter'])
+      expect((await getItem(id)).media.chapters).to.have.length(1)
+    })
+
+    it("forced over a person's chapters with no fitting Audible list, those chapters are checked, through review only", async () => {
+      bookFinder.chapters = audibleChapters({ runtimeMs: (T + 120) * 1000 })
+      pauses = [1000, 2000, 3000].map((t) => [t - 2, t + 0.5])
+      const edited = scannerChapters().map((c, i) => ({ ...c, title: `Part ${i + 1}` }))
+      const id = await createItem({ asin: ASIN, chapters: edited })
+      const library = await Database.libraryModel.findByPk(libraryId)
+      await manager.runItem(await getItem(id), library, { force: true })
+      await runAll()
+      expect(stateOf(id).status).to.equal('needs-review')
+      expect(stateOf(id).chapters.reason).to.not.equal('no-chapter-source')
+      expect(stateOf(id).chapters.source).to.include({ kind: 'scanner', fallbackFrom: 'mismatch', own: 'user' })
+      expect(stateOf(id).chapters.blockers).to.include('user-edited')
+      expect((await getItem(id)).media.chapters.map((c) => c.title)).to.deep.equal(edited.map((c) => c.title))
+    })
+
+    it('with no chapters anywhere the reason names the other edition and the missing chapters', async () => {
+      bookFinder.chapters = audibleChapters({ runtimeMs: (T + 1063) * 1000 })
+      sinon.stub(manager, 'getScannerChapters').returns([])
+      const id = await createItem({ asin: ASIN, chapters: [] })
+      await addItems([id])
+      await runAll()
+      expect(stateOf(id)).to.include({ status: 'needs-review' })
+      expect(stateOf(id).chapters).to.include({ result: 'needs-review', reason: 'no-chapter-source', why: 'other-edition', own: 'none', current: 'none' })
+      expect(stateOf(id).reason).to.equal(`chapters: no chapter list fits this edition: Audible's chapters for ${ASIN} are for another edition (18 min longer than this audio), and neither the book nor its files have chapters`)
+      expect(detectCalls).to.equal(0)
     })
 
     it('falls back to checking scanner chapters when Audible does not fit', async () => {
