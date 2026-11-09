@@ -986,6 +986,40 @@ describe('AutoPipelineManager', () => {
       expect(stateOf(id).chapters.blockers).to.include('source-near')
     })
 
+    it('a near Audible source with every start confirmed waits for a spot check, tied to the chapters it replaces', async () => {
+      bookFinder.chapters = audibleChapters({ runtimeMs: (T + 20) * 1000 })
+      const id = await createItem({ asin: ASIN })
+      await setLibrarySettings({ autoEpub: false })
+      await addItems([id])
+      await runAll()
+      const state = stateOf(id)
+      expect(state.status).to.equal('needs-review')
+      expect(state.chapters).to.include({ result: 'needs-review', reason: 'spot-check' })
+      expect(state.chapters.failing).to.deep.equal([])
+      expect(state.chapters.blockers).to.deep.equal(['source-near'])
+      const files = (await getItem(id)).media.chapters.map((c) => ({ title: c.title, start: c.start, end: c.end }))
+      expect(state.chapters.spotCheck).to.deep.equal({ why: 'source-near', diffSec: 20, variant: state.chapters.source.variant, currentHash: chapterPlan.chaptersHash(files) })
+      expect(state.reason).to.match(/^chapters: spot check: all \d+ chapter starts checked; the Audible list runs 20s off the audio/)
+      expect((await manager.getProposal(id)).spotCheck).to.include({ why: 'source-near', diffSec: 20 })
+      // nothing applied, and the review still approves it
+      expect(files).to.have.length(4)
+      await manager.approve(id)
+      expect(stateOf(id).chapters.result).to.equal('approved')
+    })
+
+    it('a near Audible source with a flagged chapter is a normal review, not a spot check', async () => {
+      bookFinder.chapters = audibleChapters({ runtimeMs: (T + 20) * 1000 })
+      speech.late.add('Chapter 2')
+      const id = await createItem({ asin: ASIN })
+      await addItems([id])
+      await runAll()
+      expect(stateOf(id).status).to.equal('needs-review')
+      expect(stateOf(id).chapters.failing).to.not.be.empty
+      expect(stateOf(id).chapters).to.not.have.property('spotCheck')
+      expect(stateOf(id).chapters.reason).to.not.equal('spot-check')
+      expect((await manager.getProposal(id)).spotCheck).to.equal(undefined)
+    })
+
     it('does not snap while MP3 files need a seek index repair, and never repairs them itself', async () => {
       const getStatus = sinon.stub().resolves({ needsRepairCount: 2, maxDrift: 43.38 })
       const startRepair = sinon.stub()

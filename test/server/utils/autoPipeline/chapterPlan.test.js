@@ -384,6 +384,34 @@ describe('autoPipeline chapterPlan', () => {
     })
   })
 
+  describe('spotCheck', () => {
+    const near = { kind: 'near', diffSec: 8.683, variant: 'debranded' }
+    const passed = { apply: false, blockers: ['source-near'], failing: [] }
+
+    it('a near Audible list that passed every check waits for a spot check (Half His Age, The Silent Companions)', () => {
+      expect(plan.spotCheck(near, passed)).to.deep.equal({ why: 'source-near', diffSec: 8.683, variant: 'debranded' })
+      expect(plan.spotCheck({ kind: 'near', diffSec: 22.67 }, passed)).to.deep.equal({ why: 'source-near', diffSec: 22.67, variant: null })
+    })
+
+    it('from a real evaluation of a near list with every start confirmed', () => {
+      const speech = { heading: true, late: false, early: false, heard: null, expected: true }
+      const snap = { complete: true, stats: { failedSegments: 0 }, chapters: [0, 1, 2].map((i) => ({ index: i, reason: 'nearest-longest-pause', confidence: 'high', speech: i ? speech : null })) }
+      expect(plan.spotCheck(near, plan.evaluatePolicy({ source: 'near', snap }))).to.include({ why: 'source-near' })
+    })
+
+    it('not with a flagged chapter (Grim Tidings, Orbital: medium confidence), another blocker or another source', () => {
+      expect(plan.spotCheck(near, { ...passed, failing: [{ index: 36, why: ['confidence-medium'] }] })).to.equal(null)
+      expect(plan.spotCheck(near, { ...passed, blockers: ['user-edited', 'source-near'] })).to.equal(null)
+      expect(plan.spotCheck(near, { ...passed, blockers: ['source-near', 'snap-incomplete'] })).to.equal(null)
+      expect(plan.spotCheck(near, { ...passed, blockers: ['source-near', 'speech-check-unavailable'] })).to.equal(null)
+      expect(plan.spotCheck({ kind: 'aligned', diffSec: 0.4 }, { apply: false, blockers: ['titles-differ'], failing: [] })).to.equal(null)
+      expect(plan.spotCheck({ kind: 'scanner' }, { apply: false, blockers: [], failing: [{ index: 1, why: ['late'] }] })).to.equal(null)
+      expect(plan.spotCheck(near, { apply: true, blockers: [], failing: [] })).to.equal(null)
+      expect(plan.spotCheck(null, passed)).to.equal(null)
+      expect(plan.spotCheck(near, null)).to.equal(null)
+    })
+  })
+
   describe('titles from the speech (retitleFromSpeech, applyRetitle)', () => {
     const speech = (over = {}) => ({ heading: false, late: false, early: false, heard: null, expected: true, before: '', after: '', ...over })
     /**
@@ -603,6 +631,93 @@ describe('autoPipeline chapterPlan', () => {
       expect(plan.coarserThanEdition(67, 68)).to.equal(false) // The Perfect Marriage
       expect(plan.coarserThanEdition(58, 52)).to.equal(false) // Leviathan Falls (more than the edition)
       expect(plan.coarserThanEdition(0, 10)).to.equal(false)
+    })
+  })
+
+  describe('ownChapters / noChapterSource (no Audible list fits the audio)', () => {
+    // Brain Damage: one m4b, 34382 s, 65 chapters a run checked (pipeline); Audible's US edition is 1063 s shorter
+    const T = 34382.123
+    const even = (n, prefix = 'Chapter ') => Array.from({ length: n }, (_, i) => ({ title: `${prefix}${i + 1}`, start: (i * T) / n, end: ((i + 1) * T) / n }))
+    const brainDamage = even(65)
+    const files4 = even(4, 'part') // what the scanner makes of four files (Red Rising: four parts)
+
+    it("the files' or a run's chapters are checked again, as before", () => {
+      expect(plan.ownChapters({ kind: 'pipeline', current: brainDamage, scannerChapters: [], T })).to.deep.equal({ chapters: brainDamage, own: 'pipeline' })
+      expect(plan.ownChapters({ kind: 'scanner', current: files4, scannerChapters: files4, T })).to.deep.equal({ chapters: files4, own: 'scanner' })
+    })
+
+    it("a person's sane chapters are checked (review stays forced by user-edited)", () => {
+      // Red Rising forced over hand-edited chapters: was "no chapter source"
+      const edited = files4.map((c, i) => ({ ...c, title: `Part ${i + 1}` }))
+      expect(plan.ownChapters({ kind: 'user', current: edited, scannerChapters: files4, T })).to.deep.equal({ chapters: edited, own: 'user' })
+    })
+
+    it("missing, single or broken current chapters fall back to the files' chapters", () => {
+      expect(plan.ownChapters({ kind: 'none', current: [], scannerChapters: files4, T })).to.deep.equal({ chapters: files4, own: 'files' })
+      const one = [{ title: 'Book', start: 0, end: T }]
+      expect(plan.ownChapters({ kind: 'user', current: one, scannerChapters: files4, T })).to.deep.equal({ chapters: files4, own: 'files' })
+      const overlapping = [
+        { title: 'a', start: 0, end: 5000 },
+        { title: 'b', start: 100, end: T }
+      ]
+      expect(plan.ownChapters({ kind: 'user', current: overlapping, scannerChapters: files4, T })).to.deep.equal({ chapters: files4, own: 'files' })
+      // one pipeline chapter (nothing to check) but chaptered files
+      expect(plan.ownChapters({ kind: 'pipeline', current: one, scannerChapters: brainDamage, T })).to.deep.equal({ chapters: brainDamage, own: 'files' })
+    })
+
+    it('nothing to check: no chapters, one chapter, or only broken lists', () => {
+      const one = [{ title: 'Book', start: 0, end: T }]
+      expect(plan.ownChapters({ kind: 'none', current: [], scannerChapters: [], T })).to.equal(null)
+      expect(plan.ownChapters({ kind: 'scanner', current: one, scannerChapters: one, T })).to.equal(null)
+      expect(plan.ownChapters({ kind: 'pipeline', current: one, scannerChapters: [], T })).to.equal(null)
+      // starts the snap cannot take: out of order, past the end of the book
+      const notIncreasing = [
+        { title: 'a', start: 0, end: 900 },
+        { title: 'c', start: 2000, end: 3000 },
+        { title: 'b', start: 1000, end: T }
+      ]
+      const outside = [
+        { title: 'a', start: 0, end: 1000 },
+        { title: 'b', start: 1000, end: T + 600 }
+      ]
+      expect(plan.ownChapters({ kind: 'user', current: notIncreasing, scannerChapters: one, T })).to.equal(null)
+      expect(plan.ownChapters({ kind: 'none', current: [], scannerChapters: outside, T })).to.equal(null)
+      expect(plan.ownChapters({ kind: 'user', current: notIncreasing, scannerChapters: outside, T })).to.equal(null)
+    })
+
+    it('long chapters (parts) are checkable, as file chapters already are', () => {
+      const parts = [
+        { title: 'Part 1', start: 0, end: T / 2 },
+        { title: 'Part 2', start: T / 2, end: T }
+      ]
+      expect(plan.ownChapters({ kind: 'user', current: parts, scannerChapters: [], T })).to.deep.equal({ chapters: parts, own: 'user' })
+      expect(plan.ownChapters({ kind: 'none', current: [], scannerChapters: parts, T })).to.deep.equal({ chapters: parts, own: 'files' })
+    })
+
+    it("the reason names the other edition and the book's side", () => {
+      const source = { kind: 'mismatch', asin: 'B0B62439N9', diffSec: 1063.133, runtimeSec: 33318.99 }
+      expect(plan.noChapterSource({ asin: 'B0B62439N9', source, current: [], scannerChapters: [], T })).to.deep.equal({
+        why: 'other-edition',
+        own: 'none',
+        text: "no chapter list fits this edition: Audible's chapters for B0B62439N9 are for another edition (18 min shorter than this audio), and neither the book nor its files have chapters"
+      })
+      // The Missing Half: Audible 177 s off; seconds below two minutes, longer when Audible's runtime is
+      const near = plan.noChapterSource({ asin: 'B0DCZXJFDX', source: { kind: 'mismatch', diffSec: 77.4, runtimeSec: T + 77.4 }, current: [{ title: 'Book', start: 0, end: T }], scannerChapters: [{ title: 'Book', start: 0, end: T }], T })
+      expect(near).to.include({ why: 'other-edition', own: 'one-chapter' })
+      expect(near.text).to.equal("no chapter list fits this edition: Audible's chapters for B0DCZXJFDX are for another edition (77 s longer than this audio), and the book has only one chapter")
+    })
+
+    it('no chapters at Audible, no ASIN, broken own chapters', () => {
+      const overlapping = [
+        { title: 'a', start: 0, end: 5000 },
+        { title: 'b', start: 100, end: T }
+      ]
+      expect(plan.noChapterSource({ asin: 'B0TEST0001', source: { kind: 'none' }, current: overlapping, scannerChapters: [], T })).to.deep.equal({
+        why: 'audible-none',
+        own: 'bad',
+        text: "no chapter list: Audible has no chapter list for B0TEST0001, and the book's own chapters are unusable (overlapping)"
+      })
+      expect(plan.noChapterSource({ asin: null, source: null, current: [], scannerChapters: [], T })).to.include({ why: 'no-asin', own: 'none', text: 'no chapter list: the book has no Audible ASIN to look its chapters up with, and neither the book nor its files have chapters' })
     })
   })
 })

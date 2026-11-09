@@ -126,4 +126,37 @@ describe('itemHealth', () => {
       .and.to.have.property('issues')
       .that.deep.equals([])
   })
+  describe('spot check (a fully checked proposal from a near Audible list)', () => {
+    // Half His Age / The Silent Companions: the file chapters stay until the owner looks at the near list's proposal
+    const source = { kind: 'near', asin: ASIN, diffSec: 22.67, runtimeSec: 2022.67, chapters: 3 }
+    const waiting = (over = {}) => ({
+      status: 'needs-review',
+      chapters: { result: 'needs-review', reason: 'spot-check', current: 'scanner', count: 3, source, spotCheck: { why: 'source-near', diffSec: 22.67, variant: 'debranded', currentHash: chapterPlan.chaptersHash(scannerChapters) }, ...over }
+    })
+
+    it('replaces what the proposal puts right with chapters-spot-check, next step the spot check', () => {
+      const before = health({ chapters: scannerChapters, state: { ...waiting(), chapters: { ...waiting().chapters, spotCheck: undefined } } })
+      expect(before.issues).to.deep.equal(['chapters-from-files', 'chapters-count', 'chapters-unverified'])
+      const result = health({ chapters: scannerChapters, state: waiting() })
+      expect(result.issues).to.deep.equal(['chapters-spot-check', 'chapters-unverified'])
+      expect(result.next).to.equal('spot-check')
+      expect(result.chapters.spotCheck).to.deep.equal({ why: 'source-near', diffSec: 22.7, count: 3, covers: ['chapters-from-files', 'chapters-count'] })
+    })
+
+    it('a match or seek index problem still comes first', () => {
+      const result = health({ files: [mp3(0, { seek: 'none', measured: 1041.24 }), mp3(1)], chapters: scannerChapters, state: waiting() })
+      expect(result.issues).to.deep.equal(['seek-index', 'chapters-spot-check', 'chapters-unverified'])
+      expect(result.next).to.equal('repair')
+    })
+
+    it('not once the chapters changed since, or the review is over, or for a proposal that is not a spot check', () => {
+      const edited = scannerChapters.map((c, i) => (i === 1 ? { ...c, start: c.start + 5 } : c))
+      expect(health({ chapters: edited, state: waiting() }).issues).to.deep.equal(['chapters-count', 'chapters-unverified'])
+      for (const state of [{ ...waiting(), status: 'done' }, waiting({ result: 'rejected' }), waiting({ spotCheck: undefined }), waiting({ spotCheck: { why: 'source-near', diffSec: 9 } })]) {
+        const result = health({ chapters: scannerChapters, state })
+        expect(result.issues).to.not.include('chapters-spot-check')
+        expect(result.chapters).to.not.have.property('spotCheck')
+      }
+    })
+  })
 })

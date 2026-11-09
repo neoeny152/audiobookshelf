@@ -949,6 +949,24 @@ function spotCheck(source, evaluation) {
 }
 
 /**
+ * A proposal that waits only for the owner's spot check: the Audible list is 'near' (its runtime NEAR_SEC or less off
+ * the audio, not aligned), which is never applied on its own however well it checks out, and every chapter passed the
+ * whole check (no failing chapter, no other blocker). It goes to review as "spot check", not as a problem: the review
+ * is the owner's decision to take a looser source, not a flaw found in the chapters.
+ *
+ * @param {{kind?: string, diffSec?: number|null, variant?: string|null}|null} source - the chapters step's source
+ * @param {{apply: boolean, blockers: string[], failing: Object[]}|null} evaluation - evaluatePolicy result
+ * @returns {{why: 'source-near', diffSec: number|null, variant: string|null}|null}
+ */
+function spotCheck(source, evaluation) {
+  if (!evaluation || evaluation.apply || source?.kind !== 'near') return null
+  if ((evaluation.failing || []).length) return null
+  const blockers = evaluation.blockers || []
+  if (blockers.length !== 1 || blockers[0] !== 'source-near') return null
+  return { why: 'source-near', diffSec: typeof source.diffSec === 'number' ? source.diffSec : null, variant: source.variant || null }
+}
+
+/**
  * Short text for a needs-review result, e.g. "3 LATE, 1 EARLY, 2 low confidence".
  *
  * @param {{blockers: string[], failing: {why: string[]}[]}} evaluation

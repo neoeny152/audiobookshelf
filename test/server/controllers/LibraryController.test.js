@@ -331,6 +331,23 @@ describe('LibraryController.getNeedsWork', () => {
     expect(items[0]).to.have.keys('libraryItemId', 'title', 'issues', 'next', 'duration', 'match', 'chapters')
   })
 
+  it('a book waiting for a spot check (fully checked near Audible list) is in the review list, not in needs work', async () => {
+    const AutoPipelineManager = require('../../../server/managers/AutoPipelineManager')
+    const chapterPlan = require('../../../server/utils/autoPipeline/chapterPlan')
+    const ASIN = 'B00I2VWW5U'
+    const morningStar = await createBook('Morning Star', audioBook({ asin: ASIN }))
+    const chapters = [{ title: 'Chapter 1', start: 0, end: 1000 }]
+    const source = { kind: 'near', asin: ASIN, diffSec: 12.4, runtimeSec: 1012.4, chapters: 3 }
+    const waiting = { status: 'needs-review', chapters: { result: 'needs-review', reason: 'spot-check', count: 3, source, spotCheck: { why: 'source-near', diffSec: 12.4, currentHash: chapterPlan.chaptersHash(chapters) } } }
+    const getState = sinon.stub(AutoPipelineManager, 'getState').returns(waiting)
+
+    expect((await callNeedsWork()).json.firstCall.args[0].items).to.deep.equal([])
+    // the same book with a normal review (the near list flagged a chapter): its chapter count is work to do
+    getState.returns({ ...waiting, chapters: { ...waiting.chapters, reason: 'source-near, 1 medium confidence', spotCheck: undefined } })
+    const { items } = (await callNeedsWork()).json.firstCall.args[0]
+    expect(items.map((item) => [item.libraryItemId, item.issues, item.next])).to.deep.equal([[morningStar.id, ['chapters-count'], 'chapters']])
+  })
+
   it('is no longer cached once a pipeline state changes (it is kept outside the database)', () => {
     const AutoPipelineManager = require('../../../server/managers/AutoPipelineManager')
     const ApiCacheManager = require('../../../server/managers/ApiCacheManager')
