@@ -185,6 +185,24 @@ describe('unspokenHeadings', () => {
       expect(result.failing).to.deep.equal([{ index: 3, why: ['heading-not-heard', 'heard-other-heading'] }])
     })
 
+    it('a number read alone in a family that reads no numbers is a word of the chapter, not a heading (All the Light We Cannot See: "4. Rue Vauborel" at "Chapter 33")', () => {
+      const chapters = openThroat()
+      chapters[3] = ch(3, 'Chapter 4', 4.809, '4. Roo Voboro Marylore curls into a ball beneath her bed.', { speech: { heard: 'Chapter 4' } })
+      chapters[3].title = 'Chapter 33'
+      const result = plan.evaluatePolicy({ source: 'aligned', snap: snapOf(chapters) })
+      expect(result.failing).to.deep.equal([])
+    })
+
+    it('...but not a number read with a heading word, nor more of them than STRAY_MAX_SHARE of the family', () => {
+      const spoken = openThroat()
+      spoken[3] = ch(3, 'Chapter 33', 4.809, 'Chapter 4. Marylore curls into a ball beneath her bed.', { speech: { heard: 'Chapter 4' } })
+      expect(plan.evaluatePolicy({ source: 'aligned', snap: snapOf(spoken) }).failing).to.deep.equal([{ index: 3, why: ['heading-not-heard', 'heard-other-heading'] }])
+      const many = openThroat()
+      many[2] = ch(2, 'Chapter 3', 4.505, '9. When the sun drops below the ridge.', { speech: { heard: 'Chapter 9' } })
+      many[3] = ch(3, 'Chapter 4', 4.809, '12. The first light means it is time to go.', { speech: { heard: 'Chapter 12' } })
+      expect(plan.evaluatePolicy({ source: 'aligned', snap: snapOf(many) }).failing.map((f) => f.index)).to.include.members([2, 3])
+    })
+
     it('POV names read as the heading are offered when they come back (Wild Dark Shore: "Rowan." "Fen." "Dominic,")', () => {
       const pattern = uh.spokenPattern([
         { index: 1, after: 'Rowan, I have hated my mother for most of my life.' },

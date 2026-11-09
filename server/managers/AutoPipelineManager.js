@@ -17,8 +17,10 @@ const chapterSnapRunner = require('../utils/chapterSnapRunner')
 const { applyChapters, isValidChapterPayload } = require('../utils/applyChapters')
 const { PipelineStore } = require('../utils/autoPipeline/store')
 const { normalizeAutoPipelineSettings, isGateOn, effectiveProvider, isAudibleProvider, regionForProvider } = require('../utils/autoPipeline/settings')
-const { itemForScoring, pickMatch, scoreCandidate, isOtherBook, fileRegionOf, isBlurbSubtitle, searchTitleFor, searchQueriesFor, isSameBookOtherRuntime, isCloseEdition, storesForLanguage, otherEditionOf, expectedLanguage, MAX_CANDIDATES, KEEP_CANDIDATES, MAX_EXTRA_SEARCHES, MAX_KEYWORD_SEARCHES } = require('../utils/autoPipeline/matchScore')
+const { itemForScoring, pickMatch, scoreCandidate, isOtherBook, fileRegionOf, isBlurbSubtitle, searchTitleFor, searchQueriesFor, isSameBookOtherRuntime, isCloseEdition, storesForLanguage, otherEditionOf, expectedLanguage, REGION_LANGUAGE, MAX_CANDIDATES, KEEP_CANDIDATES, MAX_EXTRA_SEARCHES, MAX_KEYWORD_SEARCHES } = require('../utils/autoPipeline/matchScore')
 const chapterPlan = require('../utils/autoPipeline/chapterPlan')
+const { pipelineApplicability, isNotApplicable } = require('../utils/autoPipeline/applicability')
+const { releaseParts, incompleteAudio, incompleteText } = require('../utils/autoPipeline/audioCompleteness')
 const { getItemHealth } = require('../utils/itemHealth')
 
 /**
@@ -435,11 +437,32 @@ class AutoPipelineManager extends EventEmitter {
       Logger.info(`[AutoPipeline] Not queueing ${libraryItemIds.length} item(s) from the first scan of library "${library.name}"`)
       return
     }
-    for (const id of libraryItemIds) {
-      if (this.states.has(id)) continue
+    const fresh = libraryItemIds.filter((id) => !this.states.has(id))
+    const items = !fresh.length
+      ? []
+      : await Database.libraryItemModel.findAll({
+          where: { id: fresh },
+          attributes: ['id', 'title', 'isMissing', 'mediaType', 'libraryFiles'],
+          include: { model: Database.bookModel, attributes: ['id', 'audioFiles', 'ebookFile'] }
+        })
+    // an ebook-only book has nothing for the pipeline (no audio): it is not queued, so it never shows as skipped
+    const skip = new Set(items.filter((li) => this.notApplicable(li)).map((li) => li.id))
+    for (const id of fresh) {
+      if (skip.has(id) || this.states.has(id)) continue
       await this.createState(id, library, settings, { trigger: 'scan' })
     }
     this.kick()
+  }
+
+  /**
+   * The pipeline has nothing to do for the item by design (an ebook-only book): library runs and scans do not queue it.
+   * A manual run of the item still records why it was skipped.
+   *
+   * @param {import('../models/LibraryItem')} libraryItem - with `media` (audioFiles, ebookFile) and `libraryFiles`
+   */
+  notApplicable(libraryItem) {
+    if (!libraryItem?.media) return false
+    return isNotApplicable(pipelineApplicability(libraryItem)?.code)
   }
 
   async createState(libraryItemId, library, settings, { trigger, steps = null, force = false, manual = false, title = null, userId = null, repairConsent = false }) {
@@ -535,7 +558,13 @@ class AutoPipelineManager extends EventEmitter {
     this.assertEnabled()
     if (library.mediaType !== 'book') throw new PipelineError(400, 'The auto pipeline only processes books')
     const where = { libraryId: library.id, mediaType: 'book', ...(libraryItemIds && { id: libraryItemIds }) }
-    const items = (await Database.libraryItemModel.findAll({ where, attributes: ['id', 'title', 'isMissing'] })).filter((li) => !li.isMissing)
+    const items = (
+      await Database.libraryItemModel.findAll({
+        where,
+        attributes: ['id', 'title', 'isMissing', 'mediaType', 'libraryFiles'],
+        include: { model: Database.bookModel, attributes: ['id', 'audioFiles', 'ebookFile'] }
+      })
+    ).filter((li) => !li.isMissing && !this.notApplicable(li))
     let queued = 0
     for (const li of items) {
       if (queued >= limit) break
@@ -768,7 +797,9 @@ class AutoPipelineManager extends EventEmitter {
         processing: false,
         autoFix: null
       })
-      const relevant = issues.filter((issue) => issue !== 'chapters-unverified')
+      // a spot check waits in the review list (Processing): not work for a library run, which would only analyse the
+      // book again and stop at the same spot check
+      const relevant = issues.filter((issue) => issue !== 'chapters-unverified' && issue !== 'chapters-spot-check')
       if (relevant.length) items.push({ libraryItemId: libraryItem.id, title: media.title, issues: relevant, next, duration, match, chapters })
     }
     return items
@@ -1010,8 +1041,11 @@ class AutoPipelineManager extends EventEmitter {
       this.queued(state, 'waiting', 'waiting for the library scan to finish', this.timing.libraryBusyMs)
       return this.save(state)
     }
-    if (libraryItem.isMissing || !libraryItem.isBook || !libraryItem.media.hasAudioTracks) {
-      return this.finish(state, 'skipped', 'not a book with audio tracks')
+    const skip = pipelineApplicability(libraryItem)
+    if (skip) {
+      // an ebook-only book is not applicable (nothing is wrong); missing or unreadable audio is a failure with its cause
+      state.skip = skip.code
+      return this.finish(state, skip.problem ? 'failed' : 'skipped', skip.reason)
     }
     const audioFp = chapterPlan.audioFingerprint(libraryItem.media.includedAudioFiles)
     if (!state.manual) {
@@ -1126,7 +1160,9 @@ class AutoPipelineManager extends EventEmitter {
    * When a search matches nothing, a result that is the book and only its runtime holds back is scored again with the
    * runtime of its Audible chapters (measuredRuntimes): the catalogue runtime is rounded and can be a placeholder.
    * Below the threshold the book waits for review with the best candidates of every path; when the best one is the
-   * book in an edition that does not fit the audio, as `other-edition` with that edition (state.match.edition).
+   * book in an edition that does not fit the audio, as `other-edition` with that edition (state.match.edition); when the
+   * files are a part of a release with a part missing and the book's edition runs far longer, as `audio-incomplete`
+   * (state.match.incomplete): only the missing audio can fix it.
    */
   async stepMatching(state, libraryItem, library, settings) {
     const media = libraryItem.media
@@ -1152,9 +1188,11 @@ class AutoPipelineManager extends EventEmitter {
 
     // measures MP3s without a seek header, so the scores use their real length
     await this.measureSeekIndex(libraryItem)
-    const item = itemForScoring(libraryItem)
-    const minConfidence = state.trigger === 'fix' ? FIX_MIN_CONFIDENCE : settings.autoMatchMinConfidence
     const libraryRegion = regionForProvider(provider)
+    // without a language tag the audio is taken to be in the language of the library's store: a close translation of
+    // the best candidate (the German edition the US store lists under the same title) then makes no ambiguity
+    const item = { ...itemForScoring(libraryItem), storeLanguage: REGION_LANGUAGE[libraryRegion] || null }
+    const minConfidence = state.trigger === 'fix' ? FIX_MIN_CONFIDENCE : settings.autoMatchMinConfidence
     const fileRegion = fileRegionOf(libraryItem)
     const finder = this.getBookFinder()
     /** every path tried, for the state and the log */
@@ -1272,6 +1310,13 @@ class AutoPipelineManager extends EventEmitter {
       reason = 'other-edition'
       this.log(state, 'matching', `other edition: Audible has "${edition.title}" (${edition.asin}/${edition.region}) at ${edition.runtimeMin} min, the audio is ${edition.audioMin} min (${edition.diffPct} % off, narrator ${edition.sameNarrator}); no store sells an edition that fits`)
     }
+    // the files are one part of a release whose other part(s) are missing, and the book's edition runs far longer: the
+    // audio is incomplete, no match or chapter list can fit it (Nemesis Games: only "Part 2", 471 of 1086 min)
+    const incomplete = !edition && reason === 'low-confidence' ? this.incompleteAudioOf(item, libraryItem, best, decisions, language) : null
+    if (incomplete) {
+      reason = 'audio-incomplete'
+      this.log(state, 'matching', `${incompleteText(incomplete)}: the files are ${incomplete.parts.kind} ${incomplete.parts.present.join(', ')} (${incomplete.parts.source}), Audible's "${incomplete.title}" (${incomplete.asin}/${incomplete.region}) runs ${incomplete.runtimeMin} min`)
+    }
     state.match = {
       result: 'needs-review',
       reason,
@@ -1286,11 +1331,33 @@ class AutoPipelineManager extends EventEmitter {
       ...(asinCheck ? { asinCheck } : {}),
       ...(fileEdition ? { fileEdition } : {}),
       ...(edition ? { edition } : {}),
+      ...(incomplete ? { incomplete } : {}),
       candidates
     }
     if (state.dryRun) state.match.would = `would need review: match ${reason}${best?.confidence !== null && best?.confidence !== undefined ? ` (best ${best.confidence} %)` : ''}`
     // chapters and the EPUB depend on the right book
-    return this.finish(state, 'needs-review', `match: ${reason}`)
+    return this.finish(state, 'needs-review', `match: ${incomplete ? incompleteText(incomplete) : reason}`)
+  }
+
+  /**
+   * The book's audio is a part of a release with a part missing (audioCompleteness): the files leave a part out and
+   * the book's shortest edition in the audio's language (title and author agree, only the runtime holds it back, and
+   * it scores as well as the best candidate) runs longer than the audio by more than the edition cap.
+   *
+   * @returns {Object|null} incompleteAudio with the edition's region
+   */
+  incompleteAudioOf(item, libraryItem, best, decisions, language) {
+    const parts = releaseParts(libraryItem.media.includedAudioFiles, libraryItem.media.title)
+    if (!parts?.missing.length || !best || best.confidence === null) return null
+    const editions = decisions
+      .filter((d) => d.result === 'needs-review' && d.reason === 'low-confidence')
+      .flatMap((d) => d.candidates)
+      .filter((c) => isSameBookOtherRuntime(c, language) && c.confidence >= best.confidence && c.durationMin > 0)
+      // an edition Audible says is in the audio's language first, then the shortest
+      .sort((a, b) => (b.language === language) - (a.language === language) || a.durationMin - b.durationMin)
+    const edition = editions[0]
+    const incomplete = edition ? incompleteAudio(item, edition, parts) : null
+    return incomplete ? { ...incomplete, region: edition.region } : null
   }
 
   /** pickMatch's decision with the path and region it came from (also on its candidates, for the review UI) */
@@ -1303,7 +1370,7 @@ class AutoPipelineManager extends EventEmitter {
       (c) =>
         `${c.asin} ${c.confidence}% [${Object.entries(c.components)
           .map(([k, v]) => `${k} ${v}`)
-          .join(', ')}${c.caps.length ? `; capped by ${c.caps.join(', ')}` : ''}]`
+          .join(', ')}${c.language ? `, ${c.language}` : ''}${c.caps.length ? `; capped by ${c.caps.join(', ')}` : ''}]`
     )
     this.log(state, 'matching', `${what}: ${decision.result}${decision.reason ? ` (${decision.reason})` : ''}; ${scores.join(' | ') || 'no candidates'}`)
   }
@@ -1738,6 +1805,9 @@ class AutoPipelineManager extends EventEmitter {
         c.headingConfirmed = true
       }
     }
+    // a section shorter than its after clip is judged on its own speech, not the next chapter's heading
+    const cut = chapterbotSpeech.sectionSpeech(merged.chapters.map((c) => ({ index: c.index, start: c.proposedStart, title: c.title, speech: c.speech })))
+    for (const c of merged.chapters) if (cut.has(c.index)) c.speech = cut.get(c.index)
     if (moved && Array.isArray(merged.proposedChapters)) {
       merged.proposedChapters = merged.proposedChapters.map((pc, i) => ({ ...pc, start: merged.chapters[i].proposedStart, end: i + 1 < merged.chapters.length ? merged.chapters[i + 1].proposedStart : pc.end }))
       if (merged.stats) merged.stats = { ...merged.stats, moved: merged.chapters.filter((c) => c.changed).length }
@@ -1800,15 +1870,20 @@ class AutoPipelineManager extends EventEmitter {
       if (source.kind === 'aligned') break
     }
     if (!proposedInput) {
-      // no Audible list fits the audio: the book's own chapters are checked instead, the files' (scanner) or the ones an
-      // earlier run checked or applied (pipeline), which would otherwise turn into "no chapter source" on every run after
-      if ((kind === 'scanner' || kind === 'pipeline') && current.length >= 2) {
-        source = { ...(source || {}), kind: 'scanner', fallbackFrom: source?.kind || null }
-        proposedInput = current
+      // no Audible list fits the audio: the book's own chapters are checked instead (chapterPlan.ownChapters), the
+      // files' (scanner), the ones an earlier run checked or applied (pipeline), a person's (always reviewed), or the
+      // files' when the current ones are missing or broken
+      const own = chapterPlan.ownChapters({ kind, current, scannerChapters, T })
+      if (own) {
+        source = { ...(source || {}), kind: 'scanner', fallbackFrom: source?.kind || null, ...(own.own === 'user' || own.own === 'files' ? { own: own.own } : {}) }
+        proposedInput = own.chapters
       } else {
-        state.chapters = { ...keep, result: 'needs-review', reason: 'no-chapter-source', current: kind, source }
-        if (state.dryRun) state.chapters.would = 'would need review: no chapter source'
-        return this.finish(state, 'needs-review', 'chapters: no chapter source')
+        // nothing to check: say why (another edition's list, none at Audible, no ASIN; no chapters of its own)
+        const none = chapterPlan.noChapterSource({ asin: source?.asin || asin, source, current, scannerChapters, T })
+        state.chapters = { ...keep, result: 'needs-review', reason: 'no-chapter-source', why: none.why, own: none.own, current: kind, source }
+        if (state.dryRun) state.chapters.would = `would need review: ${none.text}`
+        this.log(state, 'chapters', none.text)
+        return this.finish(state, 'needs-review', `chapters: ${none.text}`)
       }
     }
     const sourceHash = chapterPlan.chaptersHash(proposedInput)
@@ -1867,12 +1942,13 @@ class AutoPipelineManager extends EventEmitter {
       // headings the narrator does not read: how many starts the chapter gap confirmed, and the headings read in their
       // place (offered in the chapter editor and the review, never applied)
       const unspoken = evaluation.headingsUnspoken ? { ...evaluation.headingsUnspoken, spokenTitles: evaluation.spokenTitles.length } : null
-      const base = { ...keep, current: kind, source, diffSec: source.diffSec ?? null, count: proposed.length, failing: evaluation.failing, blockers: evaluation.blockers, ...(retitled ? { retitled } : {}), ...(unspoken ? { headingsUnspoken: unspoken } : {}), ...(evaluation.creditsConfirmed ? { creditsConfirmed: evaluation.creditsConfirmed } : {}) }
+      const base = { ...keep, current: kind, source, diffSec: source.diffSec ?? null, count: proposed.length, failing: evaluation.failing, blockers: evaluation.blockers, ...(retitled ? { retitled } : {}), ...(unspoken ? { headingsUnspoken: unspoken } : {}), ...(evaluation.creditsConfirmed ? { creditsConfirmed: evaluation.creditsConfirmed } : {}), ...(evaluation.headingsByNumber ? { headingsByNumber: evaluation.headingsByNumber } : {}) }
       if (evaluation.partStarts) this.log(state, 'chapters', `a part and a chapter share one start: ${evaluation.partStarts.length} starts confirmed (${[...new Set(evaluation.partStarts.map((p) => p.why))].join(', ')})`)
       if (unspoken) this.log(state, 'chapters', `headings not read by the narrator: ${unspoken.confirmed} starts confirmed by the chapter gap (${unspoken.families.map((f) => `"${f.key}"`).join(', ')})${unspoken.spokenTitles ? `; ${unspoken.spokenTitles} spoken headings offered as titles` : ''}`)
       if (evaluation.creditsConfirmed) this.log(state, 'chapters', `front or back matter: ${evaluation.creditsConfirmed} starts confirmed by the closing credits heard right at them`)
       if (retitled?.kind === 'labels') this.log(state, 'chapters', `titles from the speech: the chapters were named after their files; ${retitled.titles} named after the heading heard at their start`)
-      else if (retitled) this.log(state, 'chapters', `titles from the speech: the list numbers are ${retitled.offset} ahead of the spoken ones; ${retitled.titles} titles changed, ${retitled.suggested} suggested for review`)
+      else if (retitled) this.log(state, 'chapters', `titles from the speech: ${retitled.offset === null ? 'the list numbers differ from the spoken ones for a stretch of starts' : `the list numbers are ${retitled.offset} ahead of the spoken ones`}; ${retitled.titles} titles changed, ${retitled.suggested} suggested for review`)
+      if (evaluation.headingsByNumber) this.log(state, 'chapters', `numbers heard that differ from the titles, explained by the neighbouring starts: ${evaluation.headingsByNumber.confirmed} starts confirmed (${Object.entries(evaluation.headingsByNumber.why).map(([w, n]) => `${n} ${w}`).join(', ')})`)
       this.log(state, 'chapters', `${evaluation.apply ? 'passes' : 'fails'} the apply policy (${merged.chapters.length} chapters, moved ${merged.stats?.moved ?? '?'}${summary ? `; ${summary}` : ''})`)
 
       if (!evaluation.apply) {
@@ -1895,8 +1971,20 @@ class AutoPipelineManager extends EventEmitter {
           }
         }
         check()
-        await this.store.saveProposal(libraryItem.id, { libraryItemId: libraryItem.id, createdAt: this.now(), dryRun: !!state.dryRun, fingerprint, source, diffSec: source.diffSec ?? null, snap: merged, failing: evaluation.failing, blockers: evaluation.blockers, proposedChapters: forReview, currentChapters: applied ? partial : current, ...(retitled ? { retitled } : {}), ...(evaluation.spokenTitles.length ? { spokenTitles: evaluation.spokenTitles } : {}) })
+        // every chapter passed, only the near Audible list holds it back (never applied on its own): a spot check for
+        // the owner, not a problem. currentHash ties it to the chapters it would replace (item health)
+        const spot = partial ? null : chapterPlan.spotCheck(source, evaluation)
+        if (spot) spot.currentHash = chapterPlan.chaptersHash(current)
+        await this.store.saveProposal(libraryItem.id, { libraryItemId: libraryItem.id, createdAt: this.now(), dryRun: !!state.dryRun, fingerprint, source, diffSec: source.diffSec ?? null, snap: merged, failing: evaluation.failing, blockers: evaluation.blockers, proposedChapters: forReview, currentChapters: applied ? partial : current, ...(retitled ? { retitled } : {}), ...(evaluation.spokenTitles.length ? { spokenTitles: evaluation.spokenTitles } : {}), ...(spot ? { spotCheck: spot } : {}) })
         await this.store.removeAnalysis(libraryItem.id).catch(() => {})
+        if (spot) {
+          const off = spot.diffSec !== null ? `${Math.round(spot.diffSec * 10) / 10}s` : 'a little'
+          const text = `spot check: all ${proposed.length} chapter starts checked; the Audible list runs ${off} off the audio, so it is not applied without you`
+          state.chapters = { ...base, result: 'needs-review', reason: 'spot-check', spotCheck: spot }
+          if (state.dryRun) state.chapters.would = `would wait for a spot check (Audible list ${off} off the audio, every start checked)`
+          this.log(state, 'chapters', text)
+          return this.finish(state, 'needs-review', `chapters: ${text}`)
+        }
         if (!partial) {
           state.chapters = { ...base, result: 'needs-review', reason: summary }
           if (state.dryRun) state.chapters.would = `would need review: ${summary}`

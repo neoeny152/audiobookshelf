@@ -158,6 +158,13 @@ describe('chapterbotSpeech', () => {
       ['two numbers', '2 3. Go.'],
       ['a bare number later in the clip', 'She waited. Three. Then nothing.'],
       ['a number with a comma', 'Seven, she said nothing.'],
+      // Onyx Storm opens chapters with in-world excerpts read before the chapter's own number
+      ['a chapter the text quotes', 'An excerpt from Chapter 1 The Tactical Guide to Defeating Dragons by Colonel Elijah Joban.'],
+      ['a chapter the text refers to', 'As you will see Chapter 3 explains it.'],
+      ['a chapter named in a sentence', 'And in chapter two we learned.'],
+      // The Perfect Child: "Case #5243" heard as "6.5243 Interview"
+      ['a decimal number', '6.5243 Interview – Piper Goldstein You are saying that'],
+      ['a decimal number with a comma', '3,5 million years ago.'],
       ['not a string', undefined]
     ]
     for (const [name, after] of misses) {

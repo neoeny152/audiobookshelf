@@ -6,6 +6,7 @@
 const crypto = require('crypto')
 const chapterbotSpeech = require('../chapterbotSpeech')
 const unspokenHeadings = require('./unspokenHeadings')
+const headingNumbers = require('./headingNumbers')
 
 /** Starts closer than this compare equal (Audible ms rounding, float noise) */
 const EQUAL_TOL_SEC = 0.001
@@ -228,6 +229,93 @@ function chapterGroups(chapters) {
  */
 function coarserThanEdition(count, editionGroups) {
   return count > 0 && editionGroups >= COARSE_FACTOR * count
+}
+
+/**
+ * The book's own chapters to check when no Audible list fits the audio (another edition, no chapters at Audible, no
+ * ASIN). The snap and the speech check confirm or reject every start, exactly as for the files' chapters; who made
+ * them only decides whether the result may be applied without review (a person's chapters always go to review, see the
+ * 'user-edited' blocker).
+ * - the current chapters when they are the files' (scanner) or ones a run checked or applied (pipeline): as before
+ * - a person's chapters (user; this step only reaches them forced or clearly bad) when the snap can check them
+ * - otherwise the files' chapters (embedded chapters, or one per file) when the snap can check them: the current ones
+ *   are missing, one chapter, or broken
+ * At least two chapters: a single chapter has no start to check.
+ *
+ * @param {Object} params
+ * @param {'none'|'scanner'|'pipeline'|'user'} params.kind - classifyChapters of the current chapters
+ * @param {PlainChapter[]} params.current
+ * @param {PlainChapter[]} params.scannerChapters
+ * @param {number} params.T - book duration in seconds
+ * @returns {{chapters: PlainChapter[], own: 'scanner'|'pipeline'|'user'|'files'}|null} null: the book has no chapters to check
+ */
+function ownChapters({ kind, current = [], scannerChapters = [], T }) {
+  if ((kind === 'scanner' || kind === 'pipeline') && current.length >= 2) return { chapters: current, own: kind }
+  if (kind === 'user' && checkable(current, T)) return { chapters: current, own: 'user' }
+  if (checkable(scannerChapters, T) && !chaptersEqual(scannerChapters, current)) return { chapters: scannerChapters, own: 'files' }
+  return null
+}
+
+/**
+ * At least two chapters the snap can check: in order, inside the book, not overlapping. Long chapters are checkable
+ * (a book's parts: Red Rising's four files are checked like any file chapters; a person's list still goes to review
+ * with current-chapters-too-long).
+ *
+ * @param {PlainChapter[]} chapters
+ * @param {number} T
+ * @returns {boolean}
+ */
+function checkable(chapters, T) {
+  if (!Array.isArray(chapters) || chapters.length < 2) return false
+  const bad = clearlyBad(chapters, T)
+  return !bad || bad === 'chapters-too-long'
+}
+
+/**
+ * Why there is no chapter list to check, in words a person can act on: the Audible side (no ASIN, no chapters there,
+ * or another edition's list, how far off) and the book's side (no chapters, one chapter, broken chapters).
+ *
+ * @param {Object} params
+ * @param {string|null} params.asin - the ASIN the chapters were looked up with
+ * @param {{kind: string, diffSec?: number|null, runtimeSec?: number|null}|null} params.source - the best Audible lookup
+ * @param {PlainChapter[]} params.current
+ * @param {PlainChapter[]} params.scannerChapters
+ * @param {number} params.T
+ * @returns {{why: 'no-asin'|'audible-none'|'other-edition', own: 'none'|'one-chapter'|'bad', text: string}}
+ */
+function noChapterSource({ asin, source, current = [], scannerChapters = [], T }) {
+  let why
+  let audible
+  if (!asin) {
+    why = 'no-asin'
+    audible = 'the book has no Audible ASIN to look its chapters up with'
+  } else if (!source || source.kind === 'none') {
+    why = 'audible-none'
+    audible = `Audible has no chapter list for ${asin}`
+  } else {
+    why = 'other-edition'
+    const diff = Number(source.diffSec)
+    const runtime = Number(source.runtimeSec)
+    const longer = Number.isFinite(runtime) && runtime > T ? 'longer' : 'shorter'
+    const off = !Number.isFinite(diff) ? 'off' : diff >= 120 ? `${Math.round(diff / 60)} min ${longer}` : `${Math.round(diff)} s ${longer}`
+    audible = `Audible's chapters for ${asin} are for another edition (${off} than this audio)`
+  }
+  const lists = [current, scannerChapters].filter((l) => Array.isArray(l) && l.length)
+  let own
+  let book
+  if (!lists.length) {
+    own = 'none'
+    book = 'neither the book nor its files have chapters'
+  } else if (lists.every((l) => l.length < 2)) {
+    own = 'one-chapter'
+    book = 'the book has only one chapter'
+  } else {
+    own = 'bad'
+    const bad = lists.map((l) => (l.length >= 2 ? clearlyBad(l, T) : null)).find((b) => b && b !== 'chapters-too-long')
+    book = `the book's own chapters are unusable${bad ? ` (${bad})` : ''}`
+  }
+  const head = why === 'other-edition' ? 'no chapter list fits this edition' : 'no chapter list'
+  return { why, own, text: `${head}: ${audible}, and ${book}` }
 }
 
 /**
@@ -612,7 +700,25 @@ function acceptRecheck(first, recheck, at) {
 }
 
 /**
- * Apply retitleFromSpeech to a merged snap response (a copy): confident titles replace the chapter and proposed
+ * Titles from the speech: retitleFromSpeech when the whole list is shifted, else the stretches where the list's numbers
+ * are off while the heard numbers count up from start to start (headingNumbers.sequenceRetitle; offset null), except
+ * for placeholder titles, whose disagreement with the speech is the policy's 'titles-differ'.
+ *
+ * @param {Object[]} chapters - snap chapters with speech verdicts, in order
+ * @param {number} T
+ * @returns {{offset: number|null, rows: Object[]}|null}
+ */
+function titlesFromSpeech(chapters, T) {
+  const shifted = retitleFromSpeech(chapters, T)
+  if (shifted) return shifted
+  // placeholder titles ("Chapter 1".."Chapter N") the speech disagrees with are evaluatePolicy's 'titles-differ'
+  if (Array.isArray(chapters) && hasPlaceholderTitles(chapters)) return null
+  const rows = headingNumbers.sequenceRetitle(chapters)
+  return rows.length ? { offset: null, rows } : null
+}
+
+/**
+ * Apply titlesFromSpeech (retitleFromSpeech, or the stretches headingNumbers.sequenceRetitle finds) to a merged snap response (a copy): confident titles replace the chapter and proposed
  * titles, the others stay as they are and are marked as suggestions. Each changed chapter gets `retitle`.
  *
  * @param {Object} snap - merged snap response (chapters with speech, proposedChapters)
@@ -623,7 +729,7 @@ function acceptRecheck(first, recheck, at) {
 function applyRetitle(snap, T) {
   const chapters = snap && Array.isArray(snap.chapters) ? snap.chapters : null
   // a list of file labels is named after the headings heard (retitleLabels), never shifted
-  const retitle = chapters ? (chapters.some((c) => c.speech?.label) ? retitleLabels(chapters, T) : retitleFromSpeech(chapters, T)) : null
+  const retitle = chapters ? (chapters.some((c) => c.speech?.label) ? retitleLabels(chapters, T) : titlesFromSpeech(chapters, T)) : null
   if (!retitle || !retitle.rows.length) return { snap, retitle: null, suggested: null }
   const out = { ...snap, chapters: snap.chapters.map((c) => ({ ...c })), proposedChapters: (snap.proposedChapters || []).map((c) => ({ ...c })) }
   const suggested = out.proposedChapters.map((c) => ({ ...c }))
@@ -737,18 +843,23 @@ const PART_AS_CHAPTER_MIN_PARTS = 2
  * chapterbotSpeech.creditsAtStart), the start is confirmed by them as a chapter start is by its heading, whatever its
  * snap confidence; `creditsConfirmed` (only when there are any) says how many starts below high confidence that confirmed.
  *
+ * Numbers heard that differ from the title's where the neighbouring starts show the start is right: a part heading (or
+ * one the list has no title for) read before the title's, a title family read with another heading word but its own
+ * numbers, one number misheard between two starts that heard their own (headingNumbers.confirmNumbering;
+ * `headingsByNumber` says how many, by reason).
+ *
  * @param {Object} params
  * @param {string} params.source - 'aligned' | 'near' | 'scanner'
  * @param {Object} params.snap - merged snap response (chapters with confidence, reason, speech)
  * @param {string[]} [params.extra] - more global blockers (e.g. 'user-edited')
  * A part and a chapter that share one start (findPartStarts) count as confirmed too; `partStarts` lists them.
  *
- * @returns {{apply: boolean, blockers: string[], failing: {index: number, why: string[]}[], headingsUnspoken: {confirmed: number, families: Object[]}|null, spokenTitles: {index: number, title: string}[], creditsConfirmed?: number, partStarts?: {index: number, why: string}[]}}
+ * @returns {{apply: boolean, blockers: string[], failing: {index: number, why: string[]}[], headingsUnspoken: {confirmed: number, families: Object[]}|null, headingsByNumber: {confirmed: number, why: Object<string, number>}|null, spokenTitles: {index: number, title: string}[], creditsConfirmed?: number, partStarts?: {index: number, why: string}[]}}
  */
 function evaluatePolicy({ source, snap, extra = [] }) {
   const blockers = [...extra]
   if (source !== 'aligned' && source !== 'scanner') blockers.push(`source-${source}`)
-  if (!snap || !Array.isArray(snap.chapters)) return { apply: false, blockers: [...blockers, 'no-snap'], failing: [], headingsUnspoken: null, spokenTitles: [] }
+  if (!snap || !Array.isArray(snap.chapters)) return { apply: false, blockers: [...blockers, 'no-snap'], failing: [], headingsUnspoken: null, headingsByNumber: null, spokenTitles: [] }
   if (!snap.complete) blockers.push('snap-incomplete')
   if ((snap.stats?.failedSegments || 0) > 0) blockers.push('analysis-failed')
 
@@ -775,6 +886,10 @@ function evaluatePolicy({ source, snap, extra = [] }) {
   // file labels: a heading heard at the start confirms it (chapterbotSpeech.assessLabelSpeech), unless its number breaks
   // the run the other labels' numbers follow
   const labelOff = labelNumberOutliers(snap.chapters)
+  // numbers heard that differ from the title's for a reason the neighbouring starts explain (a part heading read first,
+  // a family read with another heading word, one number misheard): see headingNumbers.confirmNumbering
+  const numbering = headingNumbers.confirmNumbering(snap.chapters, { headingConfirmed: titleFromSpeech })
+  const byNumber = (c) => numbering.has(c.index)
 
   const failing = []
   for (const c of snap.chapters) {
@@ -791,10 +906,10 @@ function evaluatePolicy({ source, snap, extra = [] }) {
       else {
         if (s.late) why.push('late')
         if (s.early) why.push('early')
-        if (!(s.heading === true || s.expected === false || (titlesDiffer && headingAtStart(c)) || titleFromSpeech(c) || byGap(c) || byPart(c))) why.push('heading-not-heard')
+        if (!(s.heading === true || s.expected === false || (titlesDiffer && headingAtStart(c)) || titleFromSpeech(c) || byGap(c) || byPart(c) || byNumber(c))) why.push('heading-not-heard')
       }
     }
-    if (c.speech && c.speech.heard && c.speech.heading === false && !titlesDiffer && !titleFromSpeech(c) && !byGap(c) && !byPart(c)) why.push('heard-other-heading')
+    if (c.speech && c.speech.heard && c.speech.heading === false && !titlesDiffer && !titleFromSpeech(c) && !byGap(c) && !byPart(c) && !byNumber(c)) why.push('heard-other-heading')
     else if (labelOff.has(c.index)) why.push('heard-other-heading')
     if (c.retitle && !c.retitle.confident) why.push('title-unconfirmed')
     if (why.length) failing.push({ index: c.index, why })
@@ -802,15 +917,35 @@ function evaluatePolicy({ source, snap, extra = [] }) {
   const headingsUnspoken = unspoken.confirmed.size
     ? { confirmed: unspoken.confirmed.size, families: unspoken.families.filter((f) => f.accepted).map((f) => ({ key: f.key, kind: f.kind, members: f.members, confirmed: f.confirmed })) }
     : null
+  const headingsByNumber = numbering.size ? { confirmed: numbering.size, why: [...numbering.values()].reduce((o, w) => ({ ...o, [w]: (o[w] || 0) + 1 }), {}) } : null
   return {
     apply: !blockers.length && !failing.length,
     blockers,
     failing,
     headingsUnspoken,
+    headingsByNumber,
     spokenTitles: unspoken.spokenTitles,
     ...(creditsConfirmed ? { creditsConfirmed } : {}),
     ...(partStarts.size ? { partStarts: [...partStarts].map(([index, why]) => ({ index, why })) } : {})
   }
+}
+
+/**
+ * A proposal that waits only for the owner's spot check: the Audible list is 'near' (its runtime NEAR_SEC or less off
+ * the audio, not aligned), which is never applied on its own however well it checks out, and every chapter passed the
+ * whole check (no failing chapter, no other blocker). It goes to review as "spot check", not as a problem: the review
+ * is the owner's decision to take a looser source, not a flaw found in the chapters.
+ *
+ * @param {{kind?: string, diffSec?: number|null, variant?: string|null}|null} source - the chapters step's source
+ * @param {{apply: boolean, blockers: string[], failing: Object[]}|null} evaluation - evaluatePolicy result
+ * @returns {{why: 'source-near', diffSec: number|null, variant: string|null}|null}
+ */
+function spotCheck(source, evaluation) {
+  if (!evaluation || evaluation.apply || source?.kind !== 'near') return null
+  if ((evaluation.failing || []).length) return null
+  const blockers = evaluation.blockers || []
+  if (blockers.length !== 1 || blockers[0] !== 'source-near') return null
+  return { why: 'source-near', diffSec: typeof source.diffSec === 'number' ? source.diffSec : null, variant: source.variant || null }
 }
 
 /**
@@ -851,6 +986,8 @@ module.exports = {
   COARSE_FACTOR,
   chapterGroups,
   coarserThanEdition,
+  ownChapters,
+  noChapterSource,
   chaptersHash,
   chaptersEqual,
   classifyChapters,
@@ -865,11 +1002,13 @@ module.exports = {
   retitleFromSpeech,
   labelNumberOutliers,
   retitleLabels,
+  titlesFromSpeech,
   applyRetitle,
   RECHECK_CLIP_SEC,
   recheckTargets,
   acceptRecheck,
   findPartStarts,
   evaluatePolicy,
+  spotCheck,
   summarizeFailing
 }

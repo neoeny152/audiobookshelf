@@ -54,6 +54,8 @@ const PATTERN_MAX_LEAD = 3
 /** familyOffset: at least this many moved starts, and GAP_MIN_SHARE of them within OFFSET_TOL_SEC of their median */
 const OFFSET_MIN_MOVED = 4
 const OFFSET_TOL_SEC = 0.75
+/** Starts of an unspoken family that heard a number read alone (strayNumber): at most this share of its unheard ones */
+const STRAY_MAX_SHARE = 0.1
 const PATTERN_STOP = new Set(['the', 'a', 'an', 'of', 'and', 'i', 'to', 'in', 'it', 'is', 'was', 'he', 'she', 'we', 'you', 'they', 'my', 'his', 'her'])
 
 /**
@@ -144,6 +146,18 @@ function titleEndsBefore(title, before) {
   if (!tt.length) return false
   const tail = chapterbotSpeech.tokens(before).slice(-tt.length)
   return tail.length === tt.length && tt.every((t, k) => tail[k] === t)
+}
+
+/**
+ * The heading heard at a start is only a number read alone ("4. Rue Vauborel" -> "Chapter 4"), not with a heading word,
+ * and not the title's own number.
+ */
+function strayNumber(c) {
+  const s = c.speech
+  if (!s || !s.heard || !/^Chapter \d+$/.test(s.heard)) return false
+  if (chapterbotSpeech.heardHeading(s.after) !== s.heard || chapterbotSpeech.heardHeading(s.after, { bare: false })) return false
+  const own = chapterbotSpeech.heardHeading(String(c.title || ''))
+  return own !== s.heard
 }
 
 function pauseOf(c) {
@@ -299,6 +313,11 @@ function findUnspokenHeadings(chapters, { headingConfirmed = () => false } = {})
     const gapMedian = median(group.filter((c) => !afterFrontMatter(c)).map(pauseOf))
     const minGap = Math.max(GAP_MIN_SEC, GAP_MEDIAN_FRACTION * (gapMedian ?? 0))
     const offset = familyOffset(group)
+    // a number read alone at a start of a family whose narrator reads no numbers is a word of the chapter's name or of
+    // its prose ("Number 4, Rue Vauborel" heard "4. Rue Vauborel" at All the Light We Cannot See's "Chapter 33"), not
+    // a heading: it does not count as another heading heard, when such starts stay rare in the family
+    const strays = new Set(unheard.filter((c) => strayNumber(c)).map((c) => c.index))
+    const strayOk = strays.size <= Math.max(1, Math.floor(STRAY_MAX_SHARE * unheard.length))
     const gapOk = (c) => {
       const s = c.speech
       if (s.late || s.early || c.confidence !== 'high') return false
@@ -307,7 +326,7 @@ function findUnspokenHeadings(chapters, { headingConfirmed = () => false } = {})
       // the gap after the opening credits is the credits' own, not the chapter gap: only the floor applies there
       if (!Number.isFinite(d) || d < (afterFrontMatter(c) ? GAP_MIN_SEC : minGap)) return false
       // another heading heard there means a wrong start, unless it is the family's own spoken heading ("6. Noun.")
-      if (s.heard && !(pattern?.kind === 'marker' && pattern.leads.has(c.index))) return false
+      if (s.heard && !(pattern?.kind === 'marker' && pattern.leads.has(c.index)) && !(strayOk && strays.has(c.index))) return false
       return !titleEndsBefore(c.title, s.before)
     }
     const ok = unheard.filter(gapOk)

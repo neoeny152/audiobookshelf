@@ -16,6 +16,7 @@ const chapterbotSpeech = require('../utils/chapterbotSpeech')
 const chapterSpeechCheck = require('../utils/chapterSpeechCheck')
 const chapterPlan = require('../utils/autoPipeline/chapterPlan')
 const unspokenHeadings = require('../utils/autoPipeline/unspokenHeadings')
+const headingNumbers = require('../utils/autoPipeline/headingNumbers')
 const readAlong = require('../utils/readAlong')
 const { reqSupportsWebp, clampPositiveInt } = require('../utils/index')
 const { ScanResult, AudioMimeType } = require('../utils/constants')
@@ -1052,6 +1053,9 @@ class LibraryItemController {
         await chapterSpeechCheck.recheckHeadings({ chapters: rechecks, speech, titles, files, signal: ac.signal, timeoutMs: 25000, listComplete })
       }
       if (ac.signal.aborted) return
+      // a section shorter than its after clip is judged on its own speech, not the next chapter's heading
+      const cut = chapterbotSpeech.sectionSpeech(chapters.map((c) => ({ index: c.index, start: c.start, title: c.title, speech: speech[String(c.index)]?.speech || null })))
+      for (const [index, s] of cut) speech[String(index)].speech = s
       const checked = chapters.filter((c) => speech[String(c.index)]).map((c) => ({ index: c.index, speech: speech[String(c.index)].speech, ...(speech[String(c.index)].confidence ? { confidence: speech[String(c.index)].confidence } : {}) }))
       const unchecked = proposals.filter((p) => !speech[String(p.index)]).map((p) => p.index)
       res.json({ chapters: checked, unchecked, warnings })
@@ -1065,8 +1069,12 @@ class LibraryItemController {
   /**
    * POST: /api/items/:id/chapters/retitle (fork, feature chapterSpeechCheck)
    * { chapters: [{ index, title, start, speech?, pause?, confidence?, delta? }] } (the whole list, in order) -> { offset,
-   * rows: [{index, from, to, confident, why}], unspoken: { confirmed: [index], spokenTitles: [{index, title}] } },
-   * offset null when the speech shows no title shift (chapterPlan.retitleFromSpeech). `unspoken`: the starts confirmed by
+   * rows: [{index, from, to, confident, why}], unspoken: { confirmed: [index], spokenTitles: [{index, title}] },
+ * numbering: { confirmed: [{index, why}] } },
+   * offset null when the speech shows no title shift for the whole list (chapterPlan.titlesFromSpeech: rows then only for
+ * the stretches whose numbers are off, headingNumbers.sequenceRetitle). `numbering`: starts whose heard number differs
+ * from the title's for a reason the neighbouring starts explain (headingNumbers.confirmNumbering; why
+ * 'heard-after-heading' | 'heard-as-label' | 'number-misheard'). `unspoken`: the starts confirmed by
    * the chapter gap in a book whose narrator does not read the headings, and the headings read in their place
    * (unspokenHeadings.findUnspokenHeadings; needs pause, confidence and delta from the snap). `partStarts` (only when there are
    * any): [{index, why}], the starts where a part of the book and a chapter share one start (chapterPlan.findPartStarts),
@@ -1085,7 +1093,7 @@ class LibraryItemController {
       return res.status(400).json({ error: error.message })
     }
     chapters.sort((a, b) => a.index - b.index)
-    const result = chapterPlan.retitleFromSpeech(
+    const result = chapterPlan.titlesFromSpeech(
       chapters.map((c) => ({ index: c.index, title: c.title, proposedStart: c.start, speech: c.speech })),
       T
     )
@@ -1094,12 +1102,18 @@ class LibraryItemController {
       chapters.map((c) => ({ index: c.index, title: c.title, speech: c.speech, pause: c.pause, confidence: c.confidence ?? undefined, delta: c.delta ?? 0 })),
       { headingConfirmed: (c) => fromSpeech.has(c.index) }
     )
+    // numbers heard that differ from the titles where the neighbouring starts show the start is right
+    const numbering = headingNumbers.confirmNumbering(
+      chapters.map((c) => ({ index: c.index, title: c.title, speech: c.speech, pause: c.pause, confidence: c.confidence ?? undefined })),
+      { headingConfirmed: (c) => fromSpeech.has(c.index) }
+    )
     // a part and a chapter that share one start (chapterPlan.findPartStarts), with the titles from the speech applied
     const retitled = new Map((result?.rows || []).filter((r) => r.confident).map((r) => [r.index, r.to]))
     const partStarts = chapterPlan.findPartStarts(chapters.map((c) => ({ index: c.index, title: retitled.get(c.index) ?? c.title, start: c.start, speech: c.speech })))
     res.json({
       ...(result || { offset: null, rows: [] }),
       unspoken: { confirmed: [...unspoken.confirmed].sort((a, b) => a - b), spokenTitles: unspoken.spokenTitles },
+      numbering: { confirmed: [...numbering.entries()].sort((a, b) => a[0] - b[0]).map(([index, why]) => ({ index, why })) },
       ...(partStarts.size ? { partStarts: [...partStarts].map(([index, why]) => ({ index, why })).sort((a, b) => a.index - b.index) } : {})
     })
   }

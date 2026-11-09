@@ -188,7 +188,7 @@ describe('autoPipeline chapterPlan', () => {
     })
 
     it('applies only when every chapter after the first is high confidence and heard right', () => {
-      expect(plan.evaluatePolicy({ source: 'aligned', snap: snap([{}, {}, {}]) })).to.deep.equal({ apply: true, blockers: [], failing: [], headingsUnspoken: null, spokenTitles: [] })
+      expect(plan.evaluatePolicy({ source: 'aligned', snap: snap([{}, {}, {}]) })).to.deep.equal({ apply: true, blockers: [], failing: [], headingsUnspoken: null, headingsByNumber: null, spokenTitles: [] })
       expect(plan.evaluatePolicy({ source: 'scanner', snap: snap([{}, {}]) }).apply).to.equal(true)
     })
 
@@ -225,7 +225,7 @@ describe('autoPipeline chapterPlan', () => {
           over
         )
       const result = plan.evaluatePolicy({ source: 'aligned', snap: shifted(5) })
-      expect(result).to.deep.equal({ apply: false, blockers: ['titles-differ'], failing: [], headingsUnspoken: null, spokenTitles: [] })
+      expect(result).to.deep.equal({ apply: false, blockers: ['titles-differ'], failing: [], headingsUnspoken: null, headingsByNumber: null, spokenTitles: [] })
       expect(plan.summarizeFailing(result)).to.equal('the titles differ from the spoken headings (the starts line up; use the heard titles)')
 
       // a chapter where nothing was heard still needs a look
@@ -430,7 +430,7 @@ describe('autoPipeline chapterPlan', () => {
     it('every start confirmed: applies without review', () => {
       const chapters = peck()
       const { snap } = plan.applyRetitle({ complete: true, stats: {}, chapters, proposedChapters: chapters.map((c) => ({ title: c.title, start: c.proposedStart, end: 0 })) }, T)
-      expect(plan.evaluatePolicy({ source: 'aligned', snap })).to.deep.equal({ apply: true, blockers: [], failing: [], headingsUnspoken: null, spokenTitles: [] })
+      expect(plan.evaluatePolicy({ source: 'aligned', snap })).to.deep.equal({ apply: true, blockers: [], failing: [], headingsUnspoken: null, headingsByNumber: null, spokenTitles: [] })
     })
 
     it('a heard number off the offset and unrecognised back matter are suggestions for review only', () => {

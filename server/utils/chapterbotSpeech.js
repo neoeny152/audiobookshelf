@@ -444,6 +444,14 @@ function bareNumberHeading(arr) {
 
 /** "End of chapter two", "the end of part one": a heading word right after these closes the previous chapter */
 const HEARD_CLOSING = new Set(['of', 'end'])
+/**
+ * "An excerpt from Chapter 1 of The Tactical Guide", "see chapter three", "in Chapter 2 we saw": a heading word right
+ * after these is a chapter the text quotes or refers to, not this one's heading (Onyx Storm opens its chapters with
+ * in-world excerpts, "An excerpt from Chapter 3, The Codex", read before the chapter's own number)
+ */
+const HEARD_REFERENCE = new Set(['from', 'see', 'in'])
+/** A decimal number ("6.5243", "3.5 billion") is not a number read out alone: digits right after the point */
+const DECIMAL_START_RE = /^[\s"“]*\d+[.,]\d/
 
 /**
  * A spoken heading at the start of the after-clip, normalised: "Chapter Twenty-One. The rain" -> "Chapter 21",
@@ -460,12 +468,12 @@ const HEARD_CLOSING = new Set(['of', 'end'])
 function heardHeading(after, { bare = true, lead = HEARD_MAX_LEAD_WORDS } = {}) {
   const arr = headingWords(after)
   // a sentence of its own: "One." / "84:" / the whole clip; "Seven, she said" is speech
-  const bareHeard = bare && /^[\s"“]*[A-Za-z0-9][A-Za-z0-9 \-–']*?(?:[.:!?]|\s*$)/.test(String(after || '')) ? bareNumberHeading(arr) : null
+  const bareHeard = bare && /^[\s"“]*[A-Za-z0-9][A-Za-z0-9 \-–']*?(?:[.:!?]|\s*$)/.test(String(after || '')) && !DECIMAL_START_RE.test(String(after || '')) ? bareNumberHeading(arr) : null
   if (bareHeard) return bareHeard
   const limit = Math.min(arr.length, lead)
   for (let i = 0; i < limit; i++) {
     const w = arr[i].w
-    if (i > 0 && HEARD_CLOSING.has(arr[i - 1].w)) continue
+    if (i > 0 && (HEARD_CLOSING.has(arr[i - 1].w) || HEARD_REFERENCE.has(arr[i - 1].w))) continue
     if (w in HEARD_NAMED) return HEARD_NAMED[w]
     if (w in HEARD_NUMBERED) {
       const n = spokenNumberAt(arr, i + 1)

@@ -14,6 +14,7 @@ const ffmpegHelpers = require('../../../server/utils/ffmpegHelpers')
 const chapterSnapRunner = require('../../../server/utils/chapterSnapRunner')
 const chapterSnap = require('../../../server/utils/chapterSnap')
 const chapterbotClient = require('../../../server/utils/chapterbotClient')
+const chapterbotSpeech = require('../../../server/utils/chapterbotSpeech')
 const http = require('http')
 
 describe('LibraryItemController', () => {
@@ -585,7 +586,18 @@ describe('LibraryItemController', () => {
         ]
         const uq = fakeResponse()
         await LibraryItemController.retitleChapters.bind(apiRouter)({ user: user(), libraryItem, body: { chapters: quiet }, params: { id: libraryItem.id } }, uq)
-        expect(uq.json.firstCall.args[0]).to.deep.equal({ offset: null, rows: [], unspoken: { confirmed: [1, 2, 3], spokenTitles: [] } })
+        expect(uq.json.firstCall.args[0]).to.deep.equal({ offset: null, rows: [], unspoken: { confirmed: [1, 2, 3], spokenTitles: [] }, numbering: { confirmed: [] } })
+        // a number misheard between two starts that heard their own (You Did Nothing Wrong: "18." at "Chapter Fifteen")
+        const heardAs = (after, heading) => ({ before: 'and it was over.', after, heading, late: false, early: false, heard: chapterbotSpeech.heardHeading(after), expected: true })
+        const misheard = [
+          { index: 0, title: 'Opening Credits', start: 0 },
+          { index: 1, title: 'Chapter Fourteen', start: 500, pause: { start: 498, end: 502 }, speech: heardAs('14. She wakes to a hand at her throat.', true) },
+          { index: 2, title: 'Chapter Fifteen', start: 1500, pause: { start: 1498, end: 1502 }, speech: heardAs('18. She reaches for the heater.', false) },
+          { index: 3, title: 'Chapter Sixteen', start: 2500, pause: { start: 2498, end: 2502 }, speech: heardAs('16. Her eyelids have been peeled open.', true) }
+        ]
+        const mh = fakeResponse()
+        await LibraryItemController.retitleChapters.bind(apiRouter)({ user: user(), libraryItem, body: { chapters: misheard }, params: { id: libraryItem.id } }, mh)
+        expect(mh.json.firstCall.args[0].numbering).to.deep.equal({ confirmed: [{ index: 2, why: 'number-misheard' }] })
         // without the snap's confidence (an older client) nothing is confirmed
         const old = fakeResponse()
         await LibraryItemController.retitleChapters.bind(apiRouter)({ user: user(), libraryItem, body: { chapters: quiet.map(({ confidence, ...c }) => c) }, params: { id: libraryItem.id } }, old)
