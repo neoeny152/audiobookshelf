@@ -613,6 +613,17 @@ describe('LibraryItemController', () => {
         const pr = fakeResponse()
         await LibraryItemController.retitleChapters.bind(apiRouter)({ user: user(), libraryItem, body: { chapters: parts }, params: { id: libraryItem.id } }, pr)
         expect(pr.json.firstCall.args[0].partStarts).to.deep.equal([{ index: 1, why: 'part-shares-start' }])
+        // the titles read as they are, the list's last "chapter" the closing credits: End Credits, offset 0
+        const own = (n) => ({ before: 'and it was over.', after: `Chapter ${n}. The rain.`, heading: true, late: false, early: false, heard: `Chapter ${n}`, expected: true })
+        const credits = [
+          { index: 0, title: 'Chapter 1', start: 0 },
+          { index: 1, title: 'Chapter 2', start: 500, speech: own(2) },
+          { index: 2, title: 'Chapter 3', start: 1500, speech: own(3) },
+          { index: 3, title: 'Chapter 4', start: 2500, speech: { ...prose('We hope you have enjoyed this brilliant audio production. Performance copyright 2025.'), before: 'Ten years later.' } }
+        ]
+        const cr = fakeResponse()
+        await LibraryItemController.retitleChapters.bind(apiRouter)({ user: user(), libraryItem, body: { chapters: credits }, params: { id: libraryItem.id } }, cr)
+        expect(cr.json.firstCall.args[0]).to.deep.include({ offset: 0, rows: [{ index: 3, from: 'Chapter 4', to: 'End Credits', confident: true, why: 'back-matter' }] })
 
         const bad = fakeResponse()
         await LibraryItemController.speechCheckChapters.bind(apiRouter)({ user: user(), libraryItem, body: { chapters: Array.from({ length: 16 }, (_, i) => ({ index: i + 1, start: i })) }, params: { id: libraryItem.id } }, bad)

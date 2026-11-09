@@ -1074,7 +1074,8 @@ class LibraryItemController {
    * offset null when the speech shows no title shift for the whole list (chapterPlan.titlesFromSpeech: rows then only for
  * the stretches whose numbers are off, headingNumbers.sequenceRetitle). `numbering`: starts whose heard number differs
  * from the title's for a reason the neighbouring starts explain (headingNumbers.confirmNumbering; why
- * 'heard-after-heading' | 'heard-as-label' | 'number-misheard'). `unspoken`: the starts confirmed by
+ * 'heard-after-heading' | 'heard-as-label' | 'number-misheard'). Offset 0 with the closing credits or back
+ * matter of an unshifted placeholder list (chapterPlan.closingMatterFromSpeech). `unspoken`: the starts confirmed by
    * the chapter gap in a book whose narrator does not read the headings, and the headings read in their place
    * (unspokenHeadings.findUnspokenHeadings; needs pause, confidence and delta from the snap). `partStarts` (only when there are
    * any): [{index, why}], the starts where a part of the book and a chapter share one start (chapterPlan.findPartStarts),
@@ -1093,10 +1094,9 @@ class LibraryItemController {
       return res.status(400).json({ error: error.message })
     }
     chapters.sort((a, b) => a.index - b.index)
-    const result = chapterPlan.titlesFromSpeech(
-      chapters.map((c) => ({ index: c.index, title: c.title, proposedStart: c.start, speech: c.speech })),
-      T
-    )
+    const listed = chapters.map((c) => ({ index: c.index, title: c.title, proposedStart: c.start, speech: c.speech }))
+    // no shift: the closing credits or back matter that a placeholder list counts as its last chapters (offset 0)
+    const result = chapterPlan.titlesFromSpeech(listed, T) || chapterPlan.closingMatterFromSpeech(listed)
     const fromSpeech = new Set((result?.rows || []).filter((r) => r.confident && r.why !== 'renumbered').map((r) => r.index))
     const unspoken = unspokenHeadings.findUnspokenHeadings(
       chapters.map((c) => ({ index: c.index, title: c.title, speech: c.speech, pause: c.pause, confidence: c.confidence ?? undefined, delta: c.delta ?? 0 })),

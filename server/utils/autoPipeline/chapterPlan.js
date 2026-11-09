@@ -367,9 +367,26 @@ const BACK_MATTER = [
   { re: /\bafterword\b/i, title: 'Afterword' },
   { re: /\b(author'?s note|a note from the author)\b/i, title: "Author's Note" },
   { re: /\backnowledge?ments?\b/i, title: 'Acknowledgments' },
-  { re: /\b(interview|in conversation|conversation (with|between)|bonus)\b/i, title: 'Bonus Material' }
+  { re: /\b(interview|in conversation|conversation (with|between)|bonus)\b/i, title: 'Bonus Material' },
+  { re: /\babout the authors?\b/i, title: 'About the Author' },
+  // the author's letter after the book ("Dear reader, hey you, was that ending a little out there?")
+  { re: /^\W*dear readers?\b/i, title: "Author's Note" }
 ]
 const BACK_MATTER_LEAD_WORDS = 15
+/** ...and in the first words of a section of an unshifted list (closingMatterFromSpeech) */
+const CLOSING_MATTER_LEAD_WORDS = 4
+/**
+ * Front matter read out as its name right at the start of a section, as its first word or after one more ("Preface.
+ * Every useful person is respectable.", "The introduction."); the speech check only reports chapter, part, prologue,
+ * epilogue and interlude headings
+ */
+const FRONT_MATTER = [
+  { re: /^\W*(?:[\w']+\W+)?preface\b/i, title: 'Preface' },
+  { re: /^\W*(?:[\w']+\W+)?foreword\b/i, title: 'Foreword' },
+  { re: /^\W*(?:[\w']+\W+)?introduction\b/i, title: 'Introduction' },
+  { re: /^\W*(?:author'?s note|a note from the author)\b/i, title: "Author's Note" }
+]
+const FRONT_MATTER_LEAD_WORDS = 6
 
 /** Titles shifted by at most this many positions against the speech are found */
 const MAX_TITLE_SHIFT = 5
@@ -429,6 +446,11 @@ function leadWords(text, n) {
  * - the first chapter (never speech checked) takes the shifted title when the second start confirms the shift
  * - nothing heard between two starts on the shift: the shifted title (confident, 'renumbered'; the start itself is
  *   still unconfirmed, see evaluatePolicy)
+ * - before the first confirmed start, front matter read out as its name in the first words ("Preface. Every useful
+ *   person...", FRONT_MATTER): that name (confident, 'front-matter')
+ * - before the first confirmed start, right after a start where a named heading was heard ("Prologue") with nothing
+ *   heard at the starts between it and the first confirmed start: the shifted title (confident, 'renumbered', as
+ *   between two starts on the shift; the start itself is still unconfirmed)
  * - before the first confirmed start with no title left to shift in: front matter. The first section at 0 s is
  *   "Opening Credits", other short ones "Front Matter" (confident, 'front-matter'); one longer than
  *   FRONT_MATTER_MAX_SEC may be an unannounced prologue: suggestion only
@@ -478,6 +500,22 @@ function retitleFromSpeech(chapters, T) {
   const agree = heardShifts.map((set) => set.has(k))
   const first = agree.indexOf(true)
   const last = agree.lastIndexOf(true)
+  const usable = (c) => (c.speech && !c.speech.late && !c.speech.early ? c.speech : null)
+  const nothingHeard = (j) => {
+    const sp = usable(chapters[j])
+    return !heardShifts[j].size && !(sp && sp.heard) && !(sp && FRONT_MATTER.some((f) => f.re.test(leadWords(sp.after, FRONT_MATTER_LEAD_WORDS))))
+  }
+  // a start before the first one on the shift, after a named heading ("Prologue", "Epilogue - Margot", not a part
+  // heading) heard at an earlier start, with nothing heard at the starts in between and up to the first start on the shift
+  const namedAnchorBefore = (i) => {
+    let p = i - 1
+    while (p > 0 && nothingHeard(p)) p--
+    const sp = p > 0 ? usable(chapters[p]) : null
+    const heard = sp && typeof sp.heard === 'string' ? sp.heard : null
+    if (!heard || heardShifts[p].size || /^(Chapter|Part) \d+$/.test(heard)) return false
+    for (let q = i + 1; q < first; q++) if (!nothingHeard(q)) return false
+    return true
+  }
   const startOf = (c) => Number(c.proposedStart ?? c.start)
   const endOf = (i) => (i + 1 < n ? startOf(chapters[i + 1]) : T)
   const shifted = (i) => (i - k >= 0 && i - k < n ? titles[i - k] : null)
@@ -534,7 +572,12 @@ function retitleFromSpeech(chapters, T) {
     // the edges they are taken as they are, when the section is short
     const quietMatter = shifted(i) && !chapterbotSpeech.isHeadingExpected(shifted(i)) && endOf(i) - startOf(c) <= FRONT_MATTER_MAX_SEC
     if (i < first) {
-      if (quietMatter) add(i, shifted(i), true, 'front-matter')
+      const front = s && FRONT_MATTER.find((f) => f.re.test(leadWords(s.after, FRONT_MATTER_LEAD_WORDS)))
+      if (front) add(i, front.title, true, 'front-matter')
+      else if (quietMatter) add(i, shifted(i), true, 'front-matter')
+      // right after a named heading heard before the run ("Prologue") with nothing heard up to the first start on the
+      // shift: the numbering between them has no gap, so the shifted title is the one ("Chapter 1" after "Prologue")
+      else if (shifted(i) && namedAnchorBefore(i)) add(i, shifted(i), true, 'renumbered')
       else if (shifted(i)) add(i, shifted(i), false, 'renumbered-edge')
       else if (endOf(i) - startOf(c) > FRONT_MATTER_MAX_SEC) add(i, 'Prologue', false, 'front-matter-long')
       else add(i, i === 0 && startOf(c) < 1 ? 'Opening Credits' : 'Front Matter', true, 'front-matter')
@@ -643,6 +686,36 @@ function retitleLabels(chapters, T) {
     else if (i > last && c.speech?.label && c.speech.expected === false) add(c, 'End Credits', 'back-matter')
   })
   return rows.length ? { offset: 0, kind: 'labels', rows } : null
+/**
+ * Back matter at the end of a placeholder list whose titles are not shifted: Audible's "Chapter 1" to "Chapter N" count
+ * the closing credits (or an author's note) as the last chapters, so in The Girls in the Cabin "Chapter 65" opens with
+ * "We hope you have enjoyed this brilliant audio production". From the end of the list back, each section whose title
+ * is a placeholder, with no heading heard at its start, that opens with the closing credits (chapterbotSpeech.
+ * creditsAtStart: nothing said before them, none of them at the end of the clip before) is 'End Credits' ('Additional
+ * Information' for the publisher's notice on training AI, as Audible names it), one whose first
+ * CLOSING_MATTER_LEAD_WORDS words name back matter ("Author's note.", "About the author") takes that name (confident,
+ * 'back-matter', as retitleFromSpeech names back matter after a shift). The first section from the end that is neither
+ * stops it. Only when retitleFromSpeech finds no shift; the starts are not moved.
+ *
+ * @param {{index: number, title: string, speech?: Object}[]} chapters - snap chapters with speech verdicts, in order
+ * @returns {{offset: 0, rows: {index: number, from: string, to: string, confident: boolean, why: string}[]}|null}
+ */
+function closingMatterFromSpeech(chapters) {
+  if (!Array.isArray(chapters) || !hasPlaceholderTitles(chapters)) return null
+  const rows = []
+  for (let i = chapters.length - 1; i > 0; i--) {
+    const c = chapters[i]
+    const s = c.speech
+    if (!s || s.late || s.early || s.heard || s.heading === true) break
+    // the name has to open the section here: the section is a chapter of the list, not one moved in by a shift
+    const back = BACK_MATTER.find((b) => b.re.test(leadWords(s.after, CLOSING_MATTER_LEAD_WORDS)))
+    // the publisher's notice on training AI is what Audible lists as "Additional Information"
+    const closing = chapterbotSpeech.creditsAtStart(s.before, s.after) ? chapterbotSpeech.closingWordsAtStart(s.after) : null
+    const to = closing === 'notice' ? 'Additional Information' : closing ? 'End Credits' : back ? back.title : null
+    if (!to) break
+    rows.unshift({ index: c.index ?? i, from: String(c.title ?? ''), to, confident: true, why: 'back-matter' })
+  }
+  return rows.length ? { offset: 0, rows } : null
 }
 
 /** A context clip starts this far before the pause a start sits in, in the previous sentence */
@@ -729,7 +802,7 @@ function titlesFromSpeech(chapters, T) {
 function applyRetitle(snap, T) {
   const chapters = snap && Array.isArray(snap.chapters) ? snap.chapters : null
   // a list of file labels is named after the headings heard (retitleLabels), never shifted
-  const retitle = chapters ? (chapters.some((c) => c.speech?.label) ? retitleLabels(chapters, T) : titlesFromSpeech(chapters, T)) : null
+  const retitle = chapters ? (chapters.some((c) => c.speech?.label) ? retitleLabels(chapters, T) : titlesFromSpeech(chapters, T) || closingMatterFromSpeech(chapters)) : null
   if (!retitle || !retitle.rows.length) return { snap, retitle: null, suggested: null }
   const out = { ...snap, chapters: snap.chapters.map((c) => ({ ...c })), proposedChapters: (snap.proposedChapters || []).map((c) => ({ ...c })) }
   const suggested = out.proposedChapters.map((c) => ({ ...c }))
@@ -817,6 +890,22 @@ function findPartStarts(chapters) {
 /** 'part-read-as-chapter' needs at least this many parts heard as "Chapter N" */
 const PART_AS_CHAPTER_MIN_PARTS = 2
 
+ * Placeholder titles that differ from the spoken headings while the starts line up: a heading is heard right at most
+ * starts, and at most of those it is not the title's own ("Chapter 5" heard at "Chapter 4", with no consistent shift for
+ * retitleFromSpeech). Where the narrator reads the titles themselves ("Chapter 12" heard at "Chapter 12", Circe, The
+ * Girls in the Cabin) nothing differs: those starts are confirmed by their own headings, and a start that hears another
+ * heading there is flagged on its own.
+ *
+ * @param {{index: number, title: string, speech?: Object}[]} chapters
+ * @returns {boolean}
+ */
+function placeholderTitlesDiffer(chapters) {
+  if (!hasPlaceholderTitles(chapters)) return false
+  const atStart = chapters.filter((c) => c.index > 0 && !!c.speech?.heard && !c.speech.late && !c.speech.early)
+  const other = atStart.filter((c) => c.speech.heading !== true)
+  return atStart.length * 2 >= chapters.length - 1 && other.length * 2 > atStart.length
+}
+
 /**
  * Strict v1 auto-apply policy over a (complete, speech-checked) snap response.
  *
@@ -824,9 +913,11 @@ const PART_AS_CHAPTER_MIN_PARTS = 2
  * not-analysed or failed segments, and every chapter after the first is high confidence with a speech check that is
  * neither LATE nor EARLY and heard its heading (or does not expect one). A spoken heading heard where the title's was
  * not ("Chapter 5" at the start of "Chapter 4") is evidence of a wrong start, except with placeholder titles: when
- * most chapters hear a heading right at their start, the starts line up and only the titles differ ('titles-differ',
- * the review offers the heard ones). Chapters retitled from the speech first (applyRetitle) count as heard when their
- * new title is what was heard, or front or back matter recognised from the speech; a renumbered chapter with no
+ * most chapters hear a heading right at their start and most of those headings are not the title's, the starts line
+ * up and only the titles differ ('titles-differ', placeholderTitlesDiffer; the review offers the heard ones). Where the
+ * headings heard are the titles themselves nothing differs and each start counts on its own. Chapters retitled from
+ * the speech first (applyRetitle, or closingMatterFromSpeech for an unshifted placeholder list) count as heard when
+ * their new title is what was heard, or front or back matter recognised from the speech; a renumbered chapter with no
  * heading heard, and a suggested title that was not applied ('title-unconfirmed'), still need a look.
  *
  * File labels ("The Housemaid - 04", chapterbotSpeech.fileLabels): the label names no heading, so any heading heard
@@ -868,7 +959,7 @@ function evaluatePolicy({ source, snap, extra = [] }) {
   // front or back matter recognised from its place and its speech. A renumbered start heard nothing: still unconfirmed
   const retitled = snap.chapters.some((c) => c.retitle)
   const titleFromSpeech = (c) => !!c.retitle?.confident && c.retitle.why !== 'renumbered'
-  const titlesDiffer = !retitled && hasPlaceholderTitles(snap.chapters) && snap.chapters.filter((c) => c.index > 0 && headingAtStart(c)).length * 2 >= snap.chapters.length - 1
+  const titlesDiffer = !retitled && placeholderTitlesDiffer(snap.chapters)
   if (titlesDiffer) blockers.push('titles-differ')
   // a narrator who does not read the headings (or reads something else in their place): starts in the chapter gap
   // are confirmed by it, see unspokenHeadings.findUnspokenHeadings
@@ -949,24 +1040,6 @@ function spotCheck(source, evaluation) {
 }
 
 /**
- * A proposal that waits only for the owner's spot check: the Audible list is 'near' (its runtime NEAR_SEC or less off
- * the audio, not aligned), which is never applied on its own however well it checks out, and every chapter passed the
- * whole check (no failing chapter, no other blocker). It goes to review as "spot check", not as a problem: the review
- * is the owner's decision to take a looser source, not a flaw found in the chapters.
- *
- * @param {{kind?: string, diffSec?: number|null, variant?: string|null}|null} source - the chapters step's source
- * @param {{apply: boolean, blockers: string[], failing: Object[]}|null} evaluation - evaluatePolicy result
- * @returns {{why: 'source-near', diffSec: number|null, variant: string|null}|null}
- */
-function spotCheck(source, evaluation) {
-  if (!evaluation || evaluation.apply || source?.kind !== 'near') return null
-  if ((evaluation.failing || []).length) return null
-  const blockers = evaluation.blockers || []
-  if (blockers.length !== 1 || blockers[0] !== 'source-near') return null
-  return { why: 'source-near', diffSec: typeof source.diffSec === 'number' ? source.diffSec : null, variant: source.variant || null }
-}
-
-/**
  * Short text for a needs-review result, e.g. "3 LATE, 1 EARLY, 2 low confidence".
  *
  * @param {{blockers: string[], failing: {why: string[]}[]}} evaluation
@@ -1021,6 +1094,8 @@ module.exports = {
   labelNumberOutliers,
   retitleLabels,
   titlesFromSpeech,
+  closingMatterFromSpeech,
+  placeholderTitlesDiffer,
   applyRetitle,
   RECHECK_CLIP_SEC,
   recheckTargets,

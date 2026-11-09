@@ -240,6 +240,25 @@ describe('autoPipeline chapterPlan', () => {
       expect(plan.hasPlaceholderTitles([{ title: 'Chapter 1' }, { title: 'Chapter 2' }, { title: 'Prologue' }])).to.equal(false)
     })
 
+    it('placeholder titles the narrator reads as they are: nothing differs (Circe, Conversations with Friends)', () => {
+      // Circe: "Chapter 2".."Chapter 27" heard at their own starts; "After 12." at chapter 12 (heading true, heard null)
+      const own = (n) => snap(Array.from({ length: n }, (_, i) => ({ title: `Chapter ${i + 1}`, ...(i ? { speech: speech({ heard: i === 3 ? null : `Chapter ${i + 1}` }) } : {}) })))
+      expect(plan.placeholderTitlesDiffer(own(6).chapters)).to.equal(false)
+      expect(plan.evaluatePolicy({ source: 'aligned', snap: own(6) })).to.deep.equal({ apply: true, blockers: [], failing: [], headingsUnspoken: null, spokenTitles: [] })
+      // Conversations with Friends: "Part 2 Chapter 18" heard at "Chapter 18" (the heading is the title's)
+      const part = own(6)
+      part.chapters[4].speech = speech({ heard: 'Part 2' })
+      expect(plan.evaluatePolicy({ source: 'aligned', snap: part }).apply).to.equal(true)
+      // one start hears another chapter's heading while the others hear their own: that start is flagged, not the list
+      const one = own(6)
+      one.chapters[2].speech = speech({ heading: false, heard: 'Chapter 5' })
+      expect(plan.evaluatePolicy({ source: 'aligned', snap: one })).to.deep.include({ blockers: [], failing: [{ index: 2, why: ['heading-not-heard', 'heard-other-heading'] }] })
+      // The Girls in the Cabin: the credits titled "Chapter 65" at the end (no heading heard) is not a titles problem
+      const girls = own(6)
+      girls.chapters[5].speech = speech({ heading: false })
+      expect(plan.evaluatePolicy({ source: 'aligned', snap: girls })).to.deep.include({ blockers: [], failing: [{ index: 5, why: ['heading-not-heard'] }] })
+    })
+
     describe('back matter confirmed by its closing credits (speech.credits)', () => {
       const credits = (over = {}) => speech({ heading: false, expected: false, credits: true, ...over })
       const book = (last) => snap([{ title: 'Opening Credits' }, { title: 'Chapter 1' }, { title: 'Chapter 2' }, { title: 'End Credits', ...last }])
@@ -547,6 +566,110 @@ describe('autoPipeline chapterPlan', () => {
       expect(to[3]).to.deep.equal(['Prologue', true])
       // the last title fell off the list: the heard heading is only a suggestion
       expect(to[11]).to.deep.equal(['Chapter 8', false])
+    })
+
+    it('front matter read out as its name before the first start on the offset (The Faithful Executioner: "Preface.")', () => {
+      // Audible: "Opening Credits", "Chapter 1" (the preface), "Chapter 2" (where the narrator says "1. The Apprentice")
+      const chapters = peck()
+      chapters[1].speech = speech({ before: 'by Oliver Potzsch, read by Grover Gardner.', after: 'Preface. Every useful person is respectable.' })
+      chapters[1].title = 'Chapter 2'
+      chapters[2].proposedStart = 900
+      const r = plan.retitleFromSpeech(chapters, T)
+      expect(r.rows.find((x) => x.index === 1)).to.include({ to: 'Preface', confident: true, why: 'front-matter' })
+      const { snap } = plan.applyRetitle({ complete: true, stats: {}, chapters, proposedChapters: chapters.map((c) => ({ title: c.title, start: c.proposedStart, end: 0 })) }, T)
+      expect(plan.evaluatePolicy({ source: 'aligned', snap }).failing.map((f) => f.index)).to.not.include(1)
+      // prose that mentions a preface further in is not its name
+      chapters[1].speech = speech({ after: 'He had read the whole preface twice before he slept.' })
+      expect(plan.retitleFromSpeech(chapters, T).rows.find((x) => x.index === 1)).to.not.include({ to: 'Preface' })
+    })
+
+    it('a start right after a heard prologue and before the first start on the offset takes the shifted title (The Calamity Club)', () => {
+      // Opening Credits, dedication, "prologue, Birdie, September 1933", then "Welcome to the Lafayette County Orphan
+      // Asylum..." (Chapter 1, its heading not heard), then "Chapter 2." and on: the list numbers are 3 ahead
+      const titles = Array.from({ length: 12 }, (_, i) => `Chapter ${i + 1}`)
+      const after = (i) => (i === 1 ? 'To my gorgeous, brilliant mama.' : i === 2 ? 'Prologue, Birdie, September 1933.' : i === 3 ? 'Welcome to the Lafayette County Orphan Asylum for Girls.' : `Chapter ${i - 2}. Every morning.`)
+      const chapters = titles.map((title, i) => ({
+        index: i,
+        title,
+        proposedStart: [0, 20, 29, 750][i] ?? 750 + (i - 3) * 800,
+        confidence: 'high',
+        speech: i ? speech({ before: 'and so.', after: after(i), heard: i === 2 ? 'Prologue' : i > 3 ? `Chapter ${i - 2}` : null }) : null
+      }))
+      const r = plan.retitleFromSpeech(chapters, 750 + 9 * 800)
+      expect(r.offset).to.equal(3)
+      const row = (i) => r.rows.find((x) => x.index === i)
+      expect(row(2)).to.include({ to: 'Prologue', confident: true })
+      expect(row(3)).to.include({ to: 'Chapter 1', confident: true, why: 'renumbered' })
+      // the title is the numbering's, the start is still unconfirmed (no heading heard there)
+      const { snap } = plan.applyRetitle({ complete: true, stats: {}, chapters, proposedChapters: chapters.map((c) => ({ title: c.title, start: c.proposedStart, end: 0 })) }, 750 + 9 * 800)
+      expect(plan.evaluatePolicy({ source: 'aligned', snap }).failing.find((f) => f.index === 3)).to.deep.equal({ index: 3, why: ['heading-not-heard'] })
+      // a part heading before it says nothing about the numbering: stays a suggestion
+      const part = chapters.map((c) => ({ ...c, speech: c.speech && { ...c.speech } }))
+      part[2].speech = speech({ before: 'and so.', after: 'Part 1. Birdie.', heard: 'Part 1' })
+      expect(plan.retitleFromSpeech(part, 750 + 9 * 800).rows.find((x) => x.index === 3)).to.include({ confident: false })
+      // no named heading before it: stays a suggestion
+      const noPrologue = chapters.map((c) => ({ ...c, speech: c.speech && { ...c.speech } }))
+      noPrologue[2].speech = speech({ before: 'and so.', after: 'She ran down to the river.' })
+      expect(plan.retitleFromSpeech(noPrologue, 750 + 9 * 800).rows.find((x) => x.index === 3)).to.include({ confident: false, why: 'renumbered-edge' })
+    })
+
+    it('back matter after the last start on the offset: "About the author.", "Dear reader," (One Last Rainy Day)', () => {
+      const chapters = peck({ chapters: 13 })
+      chapters[12].speech = speech({ before: 'All rights reserved.', after: 'about the author. Catherine Stockett was born and raised in Jackson.' })
+      expect(plan.retitleFromSpeech(chapters, T + 600).rows.find((r) => r.index === 12)).to.include({ to: 'About the Author', confident: true, why: 'back-matter' })
+      chapters[12].speech = speech({ before: 'All rights reserved.', after: 'Dear reader, hey you, was that ending a little out there?' })
+      expect(plan.retitleFromSpeech(chapters, T + 600).rows.find((r) => r.index === 12)).to.include({ to: "Author's Note", confident: true })
+      // "dear reader" inside prose is not the letter
+      chapters[12].speech = speech({ before: 'and so.', after: 'She smiled. Oh, my dear reader, if only you knew.' })
+      expect(plan.retitleFromSpeech(chapters, T + 600).rows.find((r) => r.index === 12)).to.include({ confident: false })
+    })
+
+    describe('closing credits of an unshifted placeholder list (closingMatterFromSpeech)', () => {
+      // The Girls in the Cabin: "Chapter 1".."Chapter 65", each heading read as the title, the last one the credits
+      const girls = (lastAfter, over = {}) =>
+        Array.from({ length: 8 }, (_, i) => ({
+          index: i,
+          title: `Chapter ${i + 1}`,
+          proposedStart: i * 600,
+          confidence: 'high',
+          reason: 'inside-pause',
+          speech: i === 0 ? null : i < 7 ? speech({ heading: true, heard: `Chapter ${i + 1}`, before: 'and so.', after: `Chapter ${i + 1}. Kayla.` }) : speech({ before: 'Ten years later.', after: lastAfter, ...over })
+        }))
+      const policy = (chapters) => {
+        const { snap } = plan.applyRetitle({ complete: true, stats: {}, chapters, proposedChapters: chapters.map((c) => ({ title: c.title, start: c.proposedStart, end: 0 })) }, 4800)
+        return { snap, ev: plan.evaluatePolicy({ source: 'aligned', snap }) }
+      }
+
+      it('"We hope you have enjoyed this brilliant audio production" at "Chapter 8": End Credits, the book applies', () => {
+        const chapters = girls('We hope you have enjoyed this brilliant audio production. Performance Copyright 2025.')
+        expect(plan.retitleFromSpeech(chapters, 4800)).to.equal(null)
+        expect(plan.closingMatterFromSpeech(chapters)).to.deep.equal({ offset: 0, rows: [{ index: 7, from: 'Chapter 8', to: 'End Credits', confident: true, why: 'back-matter' }] })
+        const { snap, ev } = policy(chapters)
+        expect(snap.proposedChapters[7].title).to.equal('End Credits')
+        expect(ev).to.include({ apply: true })
+      })
+
+      it('the notice on training AI, an author\'s note and the credits before it, from the end back', () => {
+        const chapters = girls('The publisher of this audiobook does not authorize the use or reproduction of any part of this audiobook.')
+        chapters[6].speech = speech({ before: 'Thank you for listening.', after: "Author's note. As I was writing this book, a curious fact caught my eye." })
+        chapters[5].speech = speech({ before: 'I look straight ahead.', after: "We hope you've enjoyed this Spiegel and Grau production of The Calamity Club." })
+        expect(plan.closingMatterFromSpeech(chapters).rows.map((r) => r.to)).to.deep.equal(['End Credits', "Author's Note", 'Additional Information'])
+      })
+
+      it('nothing: a real last chapter, a heading heard, credits begun earlier, credits in prose, real titles', () => {
+        expect(plan.closingMatterFromSpeech(girls('She closed the door and walked down to the lake.'))).to.equal(null)
+        expect(plan.closingMatterFromSpeech(girls('Chapter 8. We hope you have enjoyed this audio production.', { heard: 'Chapter 8' }))).to.equal(null)
+        // the credits began before the start (it is late inside them)
+        expect(plan.closingMatterFromSpeech(girls('Written by Donna Tartt. Read by David Pittu.', { before: 'This has been a Hachette Audio production of' }))).to.equal(null)
+        // an opener in the last line of the story is not the credits
+        expect(plan.closingMatterFromSpeech(girls('That was my night off. I sat there listening to the radio.'))).to.equal(null)
+        // a back matter word further into the prose
+        expect(plan.closingMatterFromSpeech(girls('She laughed and said the interview was over.'))).to.equal(null)
+        const named = girls('We hope you have enjoyed this brilliant audio production.').map((c, i) => ({ ...c, title: `The ${i}` }))
+        expect(plan.closingMatterFromSpeech(named)).to.equal(null)
+        // a LATE start is not listened to where it should be
+        expect(plan.closingMatterFromSpeech(girls('We hope you have enjoyed this brilliant audio production.', { late: true }))).to.equal(null)
+      })
     })
 
     it('bare number titles ("1".."N") are placeholders too', () => {
