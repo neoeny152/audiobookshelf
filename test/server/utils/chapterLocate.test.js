@@ -4,7 +4,7 @@ const sinon = require('sinon')
 const Logger = require('../../../server/Logger')
 const chapterSnap = require('../../../server/utils/chapterSnap')
 const chapterSnapRunner = require('../../../server/utils/chapterSnapRunner')
-const { LADDER, LADDER_GIVE_UP, timedTokens, searchKey, tailKey, headingJustBefore, findHeadings, startBefore, mergeWords, isCreditsTitle, creditsStart, createLocator, _anchorCache } = require('../../../server/utils/chapterLocate')
+const { LADDER, LADDER_GIVE_UP, timedTokens, searchKey, tailKey, headingJustBefore, findHeadings, headingNear, startBefore, mergeWords, isCreditsTitle, creditsStart, createLocator, _anchorCache } = require('../../../server/utils/chapterLocate')
 
 /** Words for a book where chapter k's heading is spoken at headings[k]: filler every second, the heading two words */
 function bookWords(headings) {
@@ -69,6 +69,22 @@ describe('chapterLocate', () => {
       expect(searchKey('Chapter')).to.equal(null)
       expect(searchKey('Helldiver')).to.equal(null)
       expect(searchKey('One')).to.deep.equal({ key: ['1'], exactFirst: true, isolated: true })
+    })
+
+    it('headingNear: the own heading nearest the center, never another chapter heading or an unsearched title', () => {
+      const ws = [
+        [10, 10.4, 'content.'],
+        [11.3, 11.8, 'CHAPTER'],
+        [11.8, 12.1, 'VI.'],
+        [13.8, 14, 'I'],
+        [20, 20.4, 'Chapter'],
+        [20.4, 20.8, '16.']
+      ]
+      expect(headingNear(ws, 'Chapter 6', 0, 30, 12)).to.deep.include({ start: 11.3 })
+      expect(headingNear(ws, 'Chapter 6', 12, 30, 12)).to.equal(null)
+      expect(headingNear(ws, 'Chapter 1', 0, 30, 12)).to.equal(null)
+      expect(headingNear(ws, 'Chapter 16', 0, 30, 12)).to.deep.include({ start: 20 })
+      expect(headingNear(ws, 'Dedication', 0, 30, 12)).to.equal(null)
     })
 
     it('finds "chapter 1" but not inside "chapter 12"', () => {
@@ -561,11 +577,96 @@ describe('chapterLocate', () => {
       expect(changed.get(2)).to.include({ proposedStart: 2039.75, reason: 'heading-located', confidence: 'high' })
     })
 
+    it('a predicted start whose own heading is in the transcript taken there is a found heading (heading-located)', async () => {
+      // The Green Mile "Chapter 6": the long search windows lost "CHAPTER VI." read after the 4 s chapter gap, so the start
+      // was predicted from its neighbours; the short transcript at the prediction has it ("content Chapter | 6 I had known")
+      const words = bookWords([
+        { n: 1, at: 1040.05 },
+        { n: 2, at: 2040.05 },
+        { n: 3, at: 3040.05 }
+      ])
+      const client = fakeClient(words)
+      const transcribe = client.transcribe
+      client.transcribe = sinon.spy(async (req) => {
+        const out = await transcribe(req)
+        if (req.ranges[0].length > 30) out.results[0].words = out.results[0].words.filter((w) => !(w[0] >= 2040 && w[0] < 2041))
+        return out
+      })
+      const result = await chapterSnapRunner.runSnap({
+        libraryItemId: 'li-gm',
+        timeline,
+        T: 4000,
+        chapters,
+        options: { ...chapterSnap.DEFAULT_OPTIONS, verify: true },
+        detect,
+        verifiers: [createLocator({ titles, client, cacheKey: 'li-gm' })]
+      })
+      expect(result.chapters[2]).to.include({ proposedStart: 2039.75, reason: 'heading-located', confidence: 'high' })
+      expect(result.chapters[2].speech).to.include({ heading: true, heard: 'Chapter 2', located: true })
+      expect(result.chapters[2].speech).to.not.have.property('predicted')
+    })
+
+    it('a predicted start stays a prediction when the transcript there has no heading of its own', async () => {
+      // only the next chapter's heading is read near the prediction of chapter 2 (and "Chapter 12" for chapter 1 is no hit)
+      const words = bookWords([
+        { n: 1, at: 1040.05 },
+        { n: 3, at: 3040.05 }
+      ]).concat([
+        [2041, 2041.4, 'Chapter'],
+        [2041.4, 2041.9, '3.']
+      ])
+      words.sort((a, b) => a[0] - b[0])
+      const client = fakeClient(words)
+      const { verdicts } = await createLocator({ titles, client, cacheKey: 'li-gm2' }).verify({
+        proposals: Object.freeze([1, 2, 3].map((index) => Object.freeze({ index, originalStart: index * 1000, proposedStart: index * 1000, reason: 'nearest-longest-pause', confidence: 'high', pause: null }))),
+        timeline,
+        signal: null
+      })
+      const v2 = verdicts.find((v) => v.index === 2)
+      expect(v2).to.include({ predicted: true })
+    })
+
     it('a near prediction only slides the start to the end of the pause it is in, keeping its reason and confidence', async () => {
       // The Man Made of Smoke, Prologue: no "Prologue" is read; the start lies in the 7.85 s pause after the credits
       const chapters = [0, 1039, 2039.75].map((start, index) => ({ index, originalStart: start, proposedStart: start, reason: index ? 'inside-pause' : 'first-chapter', confidence: 'high', pause: index ? { start: start - 1, end: start + 0.5 } : null, speech: null }))
       const changed = await chapterSnapRunner.placeLocatedStarts({ chapters, verdicts: [{ index: 1, start: 1039.6, headingAt: 1039.6, predicted: true, predictedNear: true }], timeline, T: 4000, options: chapterSnap.DEFAULT_OPTIONS, detect })
       expect(changed.get(1)).to.include({ proposedStart: 1039.75, reason: 'inside-pause', confidence: 'high' })
+    })
+
+    describe('a heading two list entries share (The Martian "Chapter 1" + "Log Entry: Sol 6")', () => {
+      // the list puts "Chapter 1" 1.3 s before "Log Entry: Sol 6" (on the file start); both open with the one spoken
+      // "Chapter 1, Log Entry, Sol 6." 2.7 s into that file, with no pause anywhere near (a music bed). The snap moved
+      // "Chapter 1" 24 s back onto the silence before the opening credits; its heading is found after the next start
+      const noPauses = async () => ({ lines: [] })
+      const make = ({ nextHeard = 'Chapter 1', nextStart = 27.881, ref = 26.544 } = {}) => [
+        { index: 0, originalStart: 0, proposedStart: 0, reason: 'first-chapter', confidence: 'high', pause: null, speech: null },
+        { index: 1, originalStart: ref, proposedStart: 2.209, reason: 'nearest-longest-pause', confidence: 'low', pause: { start: 0, end: 2.459 }, speech: { heading: true, late: false, early: false, heard: 'Chapter 1', located: true } },
+        { index: 2, originalStart: nextStart, proposedStart: nextStart, reason: 'no-pause-in-window', confidence: 'none', pause: null, speech: { heading: true, late: false, early: false, heard: nextHeard } },
+        { index: 3, originalStart: 809.3, proposedStart: 809.3, reason: 'inside-pause', confidence: 'high', pause: { start: 806.7, end: 811.9 }, speech: { heading: true, heard: 'Chapter 2' } }
+      ]
+      const verdicts = [{ index: 1, start: 30.29, headingAt: 30.54 }]
+      const place = (chapters) => chapterSnapRunner.placeLocatedStarts({ chapters, verdicts, timeline, T: 4000, options: chapterSnap.DEFAULT_OPTIONS, detect: noPauses })
+
+      it('puts the start back on its source start, on no pause and not confirmed', async () => {
+        const changed = await place(make())
+        expect([...changed.keys()]).to.deep.equal([1])
+        expect(changed.get(1)).to.include({ proposedStart: 26.544, reason: 'no-pause-in-window', confidence: 'none', pause: null })
+      })
+
+      it('leaves the snap start when the next chapter hears another heading, starts after the heading, or the source start is far before it', async () => {
+        expect((await place(make({ nextHeard: 'Chapter 2' }))).size).to.equal(0)
+        expect((await place(make({ nextHeard: null }))).size).to.equal(0)
+        expect((await place(make({ nextStart: 31.2, ref: 26.544 }))).size).to.equal(0)
+        expect((await place(make({ ref: 20.1, nextStart: 27.881 }))).size).to.equal(0)
+        // Martian "Chapter 2" + "Sol 7": both in one pause, the first one high where the snap put it (heading-lookback 1 s
+        // before the source start): its heading after the next start does not move it
+        const pair = make()
+        Object.assign(pair[1], { proposedStart: 25.9, reason: 'heading-lookback', confidence: 'high', pause: { start: 24, end: 26.15 } })
+        expect((await place(pair)).size).to.equal(0)
+        const near = make()
+        Object.assign(near[1], { proposedStart: 24.1 })
+        expect((await place(near)).size).to.equal(0)
+      })
     })
 
     describe('a file that opens with a spoken lead-in before its heading (Listen for the Lie)', () => {

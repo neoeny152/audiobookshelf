@@ -279,6 +279,39 @@ function keepsOrder(proposals, i, target, T) {
   return target > prev + chapterSnap.MIN_GAP - 1e-9 && target < next - chapterSnap.MIN_GAP + 1e-9
 }
 
+/** A heading two chapters share is read at most this long after the first one's source start */
+const SHARED_HEADING_MAX = 8
+
+/**
+ * Two list entries that open with one spoken heading ("Chapter 1, Log Entry, Sol 6." for "Chapter 1" and "Log Entry:
+ * Sol 6", 1.3 s apart in the list): the first one's heading is found right after the next chapter's start, so it
+ * cannot move onto the pause before it. When there is no pause between them, the snap may have put it on a pause far
+ * away (The Martian: 24 s back, onto the silence before the opening credits). The start then goes back to its source
+ * start when all of these agree:
+ * - the next chapter starts at the heading (at most SLACK after it) and hears the same heading at its own start
+ *   (heading heard there, neither late nor early, the same `heard` as this chapter's located speech)
+ * - the source start keeps the order and lies before the next start, at most SHARED_HEADING_MAX before the heading
+ * - the snap's start is not high confidence and more than SHARED_HEADING_MAX from the heading
+ * The start is then on no pause (reason no-pause-in-window): it is where the source list puts it, not confirmed.
+ *
+ * @returns {number|null} the start, or null
+ */
+function sharedHeadingStart(proposals, i, headingAt, T) {
+  const proposal = proposals[i]
+  const next = proposals[i + 1]
+  if (!next || !Number.isFinite(headingAt)) return null
+  const heard = proposal.speech?.heard
+  const ns = next.speech
+  if (!heard || !ns || ns.heading !== true || ns.late || ns.early || ns.heard !== heard) return null
+  if (next.proposedStart > headingAt + chapterSnap.SLACK) return null
+  const ref = proposal.originalStart
+  if (!Number.isFinite(ref) || headingAt - ref > SHARED_HEADING_MAX || ref >= headingAt) return null
+  // only a start that is not confirmed where it is, and farther from the heading than a start sharing it can be
+  if (proposal.confidence === 'high' || Math.abs(headingAt - proposal.proposedStart) <= SHARED_HEADING_MAX) return null
+  if (!keepsOrder(proposals, i, ref, T)) return null
+  return ref
+}
+
 async function placeLocated({ located, proposals, starts, timeline, T, options, detect, signal, deadlineMs, pool, now }) {
   const targets = located.map((l) => l.headingAt)
   const indexes = new Set(targets.map((_, k) => k))
@@ -343,6 +376,15 @@ async function placeLocated({ located, proposals, starts, timeline, T, options, 
     if (!keepsOrder(proposals, i, target, T)) {
       Logger.debug(`[ChapterSnap] Located heading of chapter ${i} at ${headingAt} would break the order, not moved`)
       if (proposal.speech) proposal.speech = { ...proposal.speech, located: false }
+      const back = predicted ? null : sharedHeadingStart(proposals, i, headingAt, T)
+      if (back !== null) {
+        // the snap moved it away from the heading it shares with the next chapter: back to the source start
+        proposal.proposedStart = back
+        proposal.reason = chapterSnap.REASONS.NO_PAUSE_IN_WINDOW
+        proposal.pause = null
+        delete proposal.expectedDelta
+        proposal.confidence = chapterSnap.confidenceFor(proposal)
+      }
       continue
     }
     proposal.proposedStart = Math.round(target * 1000) / 1000
@@ -397,6 +439,7 @@ module.exports = {
   acquire,
   runSnap,
   placeLocatedStarts,
+  sharedHeadingStart,
   /** for tests */
   _runningJobs: runningJobs
 }

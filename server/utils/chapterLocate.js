@@ -29,6 +29,10 @@
  * the longest pause near the prediction (reason aligned-to-headings), or leaves it when there is none. A closer
  * prediction is sent with `predictedNear: true`: the start only moves to the end of that pause when it already lies in
  * it (the same silence, so it plays the same).
+ *
+ * The transcript taken at a prediction is searched for the chapter's own heading too (headingNear): a heading the
+ * wider windows missed (their long transcriptions can drop a word read after a long pause) is a found heading there,
+ * not a prediction.
  */
 
 const Logger = require('../Logger')
@@ -249,6 +253,25 @@ function startBefore(words, hit, leadSec) {
   const gap = hit.start - prev[1]
   if (gap <= 0) return hit.start
   return Math.max(0, hit.start - Math.min(leadSec, gap / 2))
+}
+
+/**
+ * The chapter's own heading (searchKey) in a transcript, between `lo` and `hi`, the one nearest `center`; null for a
+ * title that is not searched.
+ *
+ * @param {[number, number, string][]} words
+ * @param {string} title
+ * @param {number} lo
+ * @param {number} hi
+ * @param {number} center
+ * @returns {{start: number, word: number}|null}
+ */
+function headingNear(words, title, lo, hi, center) {
+  const search = searchKey(title)
+  if (!search) return null
+  const hits = findHeadings(timedTokens(words), search).filter((h) => h.start >= lo && h.start <= hi)
+  hits.sort((a, b) => Math.abs(a.start - center) - Math.abs(b.start - center))
+  return hits[0] || null
 }
 
 /**
@@ -550,6 +573,29 @@ function createLocator({ titles, bookTitle = '', skipReasons = new Set(), leadSe
         if (deadlineAt - now() >= cost(BEFORE_SEC + AFTER_SEC + 4)) {
           try {
             const near = await transcribe(at - BEFORE_SEC - 2, at + AFTER_SEC + 2)
+            // the chapter's own heading in this transcript: found after all (the wider windows' long transcriptions can
+            // drop a heading read after a long pause that this short one has, The Green Mile "content. | CHAPTER VI.")
+            const hit = headingNear(near, titles[p.index], at - BEFORE_SEC - 2, at + AFTER_SEC + 2, at)
+            if (hit) {
+              predicted--
+              delete verdict.predicted
+              delete verdict.predictedNear
+              delete verdict.confidence
+              const leadInAt = chapterSnap.fileLeadIn(p, hit.start, timeline)
+              const found = leadInAt !== null ? p.proposedStart : startBefore(near, hit, leadSec)
+              verdict.start = found
+              verdict.headingAt = hit.start
+              if (leadInAt !== null) verdict.leadIn = true
+              const moved = Math.abs(found - p.proposedStart) > SAME_START_SEC
+              if (moved) located++
+              const clips = clipsAround(near, Math.min(leadInAt !== null ? hit.start : moved ? found : p.proposedStart, hit.start - 2 * WORD_END_SLACK))
+              const sp = speech.assessSpeech(titles[p.index], clips.before, clips.after)
+              if (moved) sp.located = true
+              if (leadInAt !== null) sp.leadIn = Math.round((hit.start - p.proposedStart) * 10) / 10
+              verdict.speech = sp
+              if (sp.late || sp.early) verdict.confidence = 'low'
+              continue
+            }
             const clips = clipsAround(near, at)
             // heardAt: where it was heard, so a start placed on a pause away from it is not confirmed by it
             verdict.speech = { ...assessor.assess(p.index, clips.before, clips.after, { atEnd: speech.atListEnd(titles, p.index) }), predicted: true, heardAt: Math.round(at * 1000) / 1000 }
@@ -579,6 +625,7 @@ module.exports = {
   tailKey,
   headingJustBefore,
   findHeadings,
+  headingNear,
   startBefore,
   mergeWords,
   headingShift,
