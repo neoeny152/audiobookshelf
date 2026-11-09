@@ -551,7 +551,8 @@ function createLocator({ titles, bookTitle = '', skipReasons = new Set(), leadSe
           try {
             const near = await transcribe(at - BEFORE_SEC - 2, at + AFTER_SEC + 2)
             const clips = clipsAround(near, at)
-            verdict.speech = { ...assessor.assess(p.index, clips.before, clips.after, { atEnd: speech.atListEnd(titles, p.index) }), predicted: true }
+            // heardAt: where it was heard, so a start placed on a pause away from it is not confirmed by it
+            verdict.speech = { ...assessor.assess(p.index, clips.before, clips.after, { atEnd: speech.atListEnd(titles, p.index) }), predicted: true, heardAt: Math.round(at * 1000) / 1000 }
             if (verdict.speech.late || verdict.speech.early) verdict.confidence = 'low'
             else delete verdict.confidence
           } catch (error) {

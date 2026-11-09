@@ -1711,12 +1711,13 @@ class AutoPipelineManager extends EventEmitter {
 
   /**
    * The snap response with the speech verdicts filled in. A verdict may only lower confidence; the starts the speech
-   * check located (`placed`, see placeLocated) move, with the reason and confidence of their placement.
+   * check located (`placed`, see placeLocated) move, with the reason and confidence of their placement. A start whose
+   * own heading opens the speech heard there is high confidence (chapterSnap.headingConfirmsStart, `headingConfirmed`).
    */
   mergeSpeech(snap, speech, placed = null) {
     const merged = clone(snap)
     let moved = false
-    for (const c of merged.chapters) {
+    for (const [pos, c] of merged.chapters.entries()) {
       const p = placed?.[String(c.index)]
       if (p) {
         moved = moved || p.proposedStart !== c.proposedStart
@@ -1731,6 +1732,11 @@ class AutoPipelineManager extends EventEmitter {
       if (!v) continue
       c.speech = v.speech
       if (v.confidence) c.confidence = chapterSnap.lowerConfidence(c.confidence, v.confidence)
+      // the chapter's own heading opens the speech heard at its start: confirmed as a located heading is
+      if (c.confidence !== 'high' && chapterSnap.headingConfirmsStart(c, c.title, merged.chapters[pos - 1]?.title ?? null)) {
+        c.confidence = 'high'
+        c.headingConfirmed = true
+      }
     }
     if (moved && Array.isArray(merged.proposedChapters)) {
       merged.proposedChapters = merged.proposedChapters.map((pc, i) => ({ ...pc, start: merged.chapters[i].proposedStart, end: i + 1 < merged.chapters.length ? merged.chapters[i + 1].proposedStart : pc.end }))

@@ -1306,7 +1306,7 @@ function unglueNumbers(text) {
 }
 
 /**
- * The verify-report rules for one chapter start.
+ * assessSpeech, and whether the heading opens the after-clip (headingOpensClip)
  *
  * A start in the list's closing run (opts.atEnd, see atListEnd) is back matter when the book's closing words open its
  * clip ("The end.", the credits: bookClosingAtStart), whatever its title, or, for a title that is no chapter heading
@@ -1315,10 +1315,10 @@ function unglueNumbers(text) {
  * @param {string} title
  * @param {string} before - transcript of the clip before the start
  * @param {string} after - transcript of the clip after the start
- * @param {{atEnd?: boolean}} [opts]
- * @returns {{before: string, after: string, heading: boolean, late: boolean, early: boolean, heard: string|null, expected: boolean}}
+ * @param {{atEnd?: boolean, prevTitle?: string|null}} [opts] - prevTitle: the previous chapter's title (headingOpensClip)
+ * @returns {{verdict: {before: string, after: string, heading: boolean, late: boolean, early: boolean, heard: string|null, expected: boolean}, opens: boolean}}
  */
-function assessSpeech(title, before, after, { atEnd = false } = {}) {
+function assess(title, before, after, { atEnd = false, prevTitle = null } = {}) {
   before = String(before || '')
   after = String(after || '')
   const bw = words(before)
@@ -1400,7 +1400,89 @@ function assessSpeech(title, before, after, { atEnd = false } = {}) {
   // a chapter. Only set when true, so clients and stored verdicts that predate it read the same.
   const credits = !expected && !late && !early && !heard && creditsAtStart(before, after)
 
-  return { before: before.slice(0, MAX_TEXT), after: after.slice(0, MAX_TEXT), heading, late, early, heard, expected, ...(credits ? { credits: true } : {}) }
+  // the heading opens the after-clip (headingOpensClip): found first, with nothing before it but numbers (a list index
+  // "21.", the dates of "1961. Years of secrecy"), or the chapter's number read first as a clause of its own ("28. In
+  // some ways", "After 14. Present day")...
+  const numbersOnly = (arr, k) => k >= 0 && k <= HEARD_MAX_LEAD_WORDS && arr.slice(0, k).every((t) => /^\d+$/.test(t))
+  const hw = headingWords(after)
+  const aloneFirst = (n) => hw.length > 0 && tokens(hw[0].w)[0] === n && hw[0].stop
+  const numberOpens = (!!headingNumber && (aloneFirst(headingNumber) || (hw.length > 1 && garbledHeadingWord(hw[0].w, tt[0]) && tokens(hw[1].w)[0] === headingNumber && hw[1].stop))) || (!!listNumber && aloneFirst(listNumber[1]))
+  // a title that is only a number ("Two", "003") opens the clip only as that number said alone ("Two. I never went
+  // back"), not as a number in a sentence ("three children and not two")
+  const bareNumberTitle = allTitleTok.length === 1 && /^\d+$/.test(allTitleTok[0])
+  const firstHeard = bareNumberTitle ? aloneFirst(allTitleTok[0]) : numbersOnly(hay, keyAt) || numbersOnly(afterTok, keyAtAll) || numbersOnly(hay, mostlyAt) || (droppedAt >= 0 && droppedAt <= DROPPED_HEADING_LEAD && numbersOnly(hay, droppedAt)) || numberOpens
+  // ...right after a break: the before-clip ends a sentence ("...pool of his own blood."), or ends with the previous
+  // chapter's own heading ("Part 3" for "Part Three", "Part 4. The Trick to Falling"), which Whisper often leaves without
+  // a full stop. A start after a word that runs on ("the door to | Pollard's Tavern", "The | Ring of Fire", "1947 to |
+  // 1949", "William Shakespeare, Henry | 6. Ballard's Mill", "Chapter 2. The | Bridge, 1865") splits a sentence, a title
+  // or a number, whatever is heard after it
+  const bh = headingWords(before)
+  const clauseStarts = bh.map((x, k) => (k === 0 || bh[k - 1].stop ? k : -1)).filter((k) => k >= 0)
+  const endsWithPrevHeading =
+    !!prevTitle &&
+    clauseStarts.slice(-2).some(
+      (k) =>
+        assess(
+          prevTitle,
+          '',
+          bh
+            .slice(k)
+            .map((x) => x.w)
+            .join(' ')
+        ).verdict.heading
+    )
+  // a part or chapter heading read just before the start that is not the previous chapter's: the heading block runs
+  // across the start ("Who the hell did I kill last night? Part 2. | 46. Wendy." in a list without part chapters)
+  const endsWithSpokenHeading = clauseStarts.slice(-2).some((k) => /^(chapter|part|book|volume)$/.test(bh[k].w) && /^\d+$/.test(tokens(bh[k + 1]?.w || '')[0] || ''))
+  const cleanBreak = !bh.length || endsWithPrevHeading || (/[.!?…:;]["'”’)\]]*\s*$/.test(before) && !endsWithSpokenHeading)
+  // ...and the before-clip does not end inside the heading: with the heading word, the list index or another word of the
+  // title ("...we had to be content Chapter | 6 I had known", "...knowing the difference. 6. | Nina" for "6. Nina",
+  // "Chapter 2. | The Bridge, 1865" for "2. The Bridge, 1865", "Twelve. | Twelve. What someone" for "Chapter 12")
+  const lastBefore = tokens(bw.slice(-2).join(' ')).slice(-1)[0]
+  const splitsHeading = !!lastBefore && (HEADING_WORD_RE.test(lastBefore) || (!!listNumber && lastBefore === listNumber[1]) || allTitleTok.some((t) => tokenMatch(lastBefore, t) || NUMBER_HOMOPHONES[t] === lastBefore))
+  // ...and the after-clip is not Whisper counting on a silence or noise ("1. 2. 4. Reaper. 4. 3. 4. 4. 5.")
+  const countingLoop = afterTok.slice(0, 9).filter((t) => /^\d+$/.test(t)).length >= 6
+  // ...nor with the heading itself (the start is after it: "Iona. 1817. Waterloo to Hampton Court. | Iona was floored",
+  // "My husband's wife. | My husband's wife is"); for heading titles that is LATE
+  const tailHay = tailTok.filter((t) => !TITLE_STOP.has(t))
+  const headingBefore = tt.length > 0 && findTokens(tailHay, tt, isHeadingTitle) >= 0
+  const opens = heading && !late && !early && firstHeard && cleanBreak && !splitsHeading && !headingBefore && !countingLoop
+
+  return { verdict: { before: before.slice(0, MAX_TEXT), after: after.slice(0, MAX_TEXT), heading, late, early, heard, expected, ...(credits ? { credits: true } : {}) }, opens }
+}
+
+/**
+ * The verify-report rules for one chapter start.
+ *
+ * @param {string} title
+ * @param {string} before - transcript of the clip before the start
+ * @param {string} after - transcript of the clip after the start
+ * @param {{atEnd?: boolean}} [opts] - see assess
+ * @returns {{before: string, after: string, heading: boolean, late: boolean, early: boolean, heard: string|null, expected: boolean}}
+ */
+function assessSpeech(title, before, after, { atEnd = false } = {}) {
+  return assess(title, before, after, { atEnd }).verdict
+}
+
+/**
+ * Whether the chapter's own heading opens the after-clip right after a break, so the start is right before it:
+ * - the heading is heard (not LATE or EARLY) as the first words of the clip, or after numbers only (a list index such as
+ *   "21." for "21. Inej", the date read before a named heading: "1961. Years of secrecy"), or as the chapter's number
+ *   said alone first ("28. In some ways" for "Chapter 28"); a title that is only a number only as that number alone
+ * - the before-clip ends a sentence, or with the previous chapter's heading (`prevTitle`: "Can I give you a key ages
+ *   ago? Part 3" before "Chapter 28" after "Part Three"), and not with the heading word ("...content Chapter | 6")
+ * Other words before the heading ("Mark Watney. Diary of an AssCan" after "...selections from the files of"), or a start
+ * after a word that runs on ("the door to | Pollard's Tavern", "The | Ring of Fire"), split a sentence, a lead-in or the
+ * title: not opened.
+ *
+ * @param {string} title
+ * @param {string} before
+ * @param {string} after
+ * @param {string|null} [prevTitle] - the previous chapter's title
+ * @returns {boolean}
+ */
+function headingOpensClip(title, before, after, prevTitle = null) {
+  return assess(title, before, after, { prevTitle }).opens
 }
 
 /**
@@ -1722,6 +1804,7 @@ module.exports = {
   closingWordsAtStart,
   creditsAtStart,
   assessSpeech,
+  headingOpensClip,
   fileLabels,
   assessLabelSpeech,
   speechAssessor,

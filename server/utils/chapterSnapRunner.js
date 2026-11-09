@@ -212,6 +212,11 @@ async function runSnap({ libraryItemId, timeline, T, chapters, itemChapters = []
     }
   }
   if (located.length) await placeLocated({ located, proposals, starts, timeline, T, options, detect, signal, deadlineMs: Math.max(5000, deadlineMs - (now() - startedAt)), pool, now })
+  // a start whose own heading opens the speech heard there is confirmed by it, as a located heading is
+  const titleAt = (i) => chapterSnap.resolveTitle(chapters[i]?.title, itemChapters, i)
+  for (const proposal of proposals) {
+    if (proposal.speech && proposal.confidence !== 'high' && chapterSnap.headingConfirmsStart(proposal, titleAt(proposal.index), proposal.index > 0 ? titleAt(proposal.index - 1) : null)) proposal.confidence = 'high'
+  }
 
   // the response reports moves against the caller's starts, not the re-anchored ones
   if (reanchored) {

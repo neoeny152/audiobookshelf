@@ -17,6 +17,9 @@
  * The caller (chapterSnapRunner) does the silence detection and hands parsed pauses to these functions.
  */
 
+// the speech rules (text only) for headingConfirmsStart
+const chapterbotSpeech = require('./chapterbotSpeech')
+
 const MAX_CHAPTERS = 1000
 const MAX_TITLE_LENGTH = 1000
 const SLACK = 0.3
@@ -949,6 +952,42 @@ function confidenceFor(proposal) {
   return 'medium'
 }
 
+/** Snap reasons a start can have where the speech check hears its own heading right after it (headingConfirmsStart) */
+const HEADING_CONFIRMABLE = new Set([REASONS.INSIDE_PAUSE, REASONS.NEAREST_LONGEST_PAUSE, REASONS.HEADING_LOOKBACK, REASONS.ALIGNED_TO_HEADINGS])
+
+/**
+ * Whether the speech heard at a start confirms it, as a heading the heading search finds right after the pause the
+ * start sits on does (reason heading-located, high): the chapter's own heading opens the after-clip
+ * (chapterbotSpeech.headingOpensClip: heard first, or after numbers only, not LATE or EARLY, the before-clip not ending
+ * inside it), and the start is on a pause whose end was analysed. confidenceFor goes by the pause and the move alone, so
+ * a short pause between a part heading and the chapter heading ("Part 3. Fear. | 1947 to 1949. The Shadow of a
+ * Nightmare"), a start placed from the headings around it, or a move a little more than HIGH_DELTA stays medium or low
+ * although the heading is heard right there.
+ *
+ * Not for speech heard elsewhere: a verdict of the heading search heard at another start (`located`), at the heading
+ * after a file's lead-in (`leadIn`), or at a predicted start (`predicted`) unless that point (`heardAt`) lies in the pause
+ * the start ended up on. A start
+ * moved more than LOW_DELTA from where it was expected stays as it is (another chapter with the same title may be that
+ * far away: "Chapter 1" of each part), and so does a start without a pause.
+ *
+ * @param {{reason: string, pause?: {start: number, end: number, endClipped?: boolean}|null, speech?: Object|null, originalStart: number, proposedStart: number, expectedDelta?: number}} proposal
+ * @param {string} title - the title the speech was checked against
+ * @param {string|null} [prevTitle] - the previous chapter's title (its heading may end the before-clip)
+ * @returns {boolean}
+ */
+function headingConfirmsStart(proposal, title, prevTitle = null) {
+  const s = proposal?.speech
+  // located (true: heard at the located start, false: that start was not applied) and leadIn (heard at the heading after
+  // a file's lead-in): heard elsewhere than at this start
+  if (!s || s.heading !== true || s.late || s.early || s.located !== undefined || s.leadIn !== undefined) return false
+  if (!HEADING_CONFIRMABLE.has(proposal.reason)) return false
+  const { pause } = proposal
+  if (!pause || pause.endClipped || !Number.isFinite(pause.start) || !Number.isFinite(pause.end)) return false
+  if (s.predicted && !(Number.isFinite(s.heardAt) && s.heardAt >= pause.start - SLACK && s.heardAt <= pause.end + SLACK)) return false
+  if (proposal.reason !== REASONS.INSIDE_PAUSE && moveOffExpected(proposal) > LOW_DELTA + EPS) return false
+  return chapterbotSpeech.headingOpensClip(title, s.before, s.after, prevTitle)
+}
+
 /**
  * Lower a confidence, never raise it
  */
@@ -1113,6 +1152,7 @@ module.exports = {
   FILE_LEAD_IN_MAX,
   fileLeadIn,
   confidenceFor,
+  headingConfirmsStart,
   lowerConfidence,
   resolveTitle,
   buildResponse

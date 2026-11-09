@@ -236,7 +236,7 @@ describe('chapterLocate', () => {
         signal: null
       })
       expect(verdicts[1]).to.include({ index: 2, start: 2099.75, headingAt: 2099.75, predicted: true })
-      expect(verdicts[1].speech).to.include({ heading: false, predicted: true })
+      expect(verdicts[1].speech).to.include({ heading: false, predicted: true, heardAt: 2099.75 })
       expect(verdicts[0]).to.not.have.property('predicted')
     })
 
