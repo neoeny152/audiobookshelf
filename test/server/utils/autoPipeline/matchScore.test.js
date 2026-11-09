@@ -1,6 +1,6 @@
 const { expect } = require('chai')
 
-const { scoreCandidate, pickMatch, titleVariants, itemForScoring, regionForLocale, fileRegionOf, isBlurbSubtitle, searchTitleFor, isOtherBook, isSameBookOtherRuntime, storesForLanguage, otherEditionOf, languageName, expectedLanguage } = require('../../../../server/utils/autoPipeline/matchScore')
+const { scoreCandidate, pickMatch, titleVariants, itemForScoring, regionForLocale, fileRegionOf, isBlurbSubtitle, searchTitleFor, isOtherBook, isSameBookOtherRuntime, storesForLanguage, otherEditionOf, languageName, expectedLanguage, isTranslationOf } = require('../../../../server/utils/autoPipeline/matchScore')
 
 // Dungeon Crawler Carl, book 1: about 13 h 40 min
 const DCC_MIN = 820
@@ -491,6 +491,62 @@ describe('autoPipeline matchScore noisy local metadata', () => {
       // no language tag, or one this code does not know: no cap
       expect(scoreCandidate({ ...vicious, language: null }, candidate({ title: 'Vicious', author: 'V. E. Schwab', duration: 623, asin: 'X', language: 'German' })).caps).to.not.include('language')
       expect(scoreCandidate({ ...vicious, language: 'english (us)' }, candidate({ title: 'Vicious', author: 'V. E. Schwab', duration: 623, asin: 'X', language: 'German' })).caps).to.not.include('language')
+    })
+
+    describe('a close translation is no rival (Demon Copperhead, Audible US 2026-11)', () => {
+      // the audio: 1263.2 min, no language tag, no narrator; Audible US lists the German, French and Italian editions
+      const demon = item({ title: 'Demon Copperhead', authors: ['Barbara Kingsolver'], narrators: [], durationSec: 75792.834218, language: null })
+      const us = candidate({ title: 'Demon Copperhead', subtitle: null, author: 'Barbara Kingsolver', narrator: 'Charlie Thurston', duration: 1263, series: null, asin: 'B09QH6P7X4', language: 'English' })
+      const de = candidate({ title: 'Demon Copperhead (German edition)', subtitle: null, author: 'Barbara Kingsolver', narrator: 'Fabian Busch', duration: 1239, series: null, asin: 'B0CQSZ2LRR', language: 'German' })
+      const fr = candidate({ title: "On m'appelle Demon Copperhead", subtitle: null, author: 'Barbara Kingsolver', narrator: 'Benjamin Jungers', duration: 1324, series: null, asin: 'B0CVQGK3ZP', language: 'French' })
+      const it_ = candidate({ title: 'Demon Copperhead', subtitle: null, author: 'Barbara Kingsolver', narrator: 'Riccardo Ricobello', duration: 1391, series: null, asin: 'B0CP2RB5YQ', language: 'Italian' })
+      const results = [us, de, fr, it_]
+
+      it('was ambiguous without the store language: the German edition scores 97', () => {
+        const decision = pickMatch(demon, results, 95)
+        expect(decision).to.include({ result: 'needs-review', reason: 'ambiguous', asin: 'B09QH6P7X4', confidence: 100 })
+        expect(decision.candidates[1]).to.include({ asin: 'B0CQSZ2LRR', confidence: 97, language: 'german' })
+      })
+
+      it('the US store sells English: the German edition is a translation, the English one is matched', () => {
+        const decision = pickMatch({ ...demon, storeLanguage: 'english' }, results, 95)
+        expect(decision).to.include({ result: 'matched', reason: null, asin: 'B09QH6P7X4', confidence: 100 })
+        expect(decision.candidate.asin).to.equal('B09QH6P7X4')
+        // the translation is still listed for the review UI, it is only no rival
+        expect(decision.candidates.map((c) => c.asin)).to.include('B0CQSZ2LRR')
+        // the language tag decides when there is one (and caps the translation, as for Vicious)
+        expect(pickMatch({ ...demon, language: 'english', storeLanguage: 'german' }, results, 95)).to.include({ result: 'matched', asin: 'B09QH6P7X4' })
+      })
+
+      it('negative: a translation that fits better is never set aside, the store language edition stays its rival', () => {
+        // the audio is the German reading (its runtime): the English edition 1.9 % off is within 3 points
+        const decision = pickMatch({ ...demon, durationSec: 1239 * 60, storeLanguage: 'english' }, results, 95)
+        expect(decision).to.include({ result: 'needs-review', reason: 'ambiguous', asin: 'B0CQSZ2LRR' })
+        // in the German store the same audio is the German edition
+        expect(pickMatch({ ...demon, durationSec: 1239 * 60, storeLanguage: 'german' }, results, 95)).to.include({ result: 'matched', asin: 'B0CQSZ2LRR' })
+      })
+
+      it('negative: two editions in the same language, an unknown language or no store language stay ambiguous', () => {
+        const usOther = { ...us, asin: 'B0OTHERUS1', narrator: 'Someone Else' }
+        expect(pickMatch({ ...demon, storeLanguage: 'english' }, [us, usOther], 95)).to.include({ result: 'needs-review', reason: 'ambiguous' })
+        for (const language of [null, 'Klingon', 'Dutch']) {
+          expect(pickMatch({ ...demon, storeLanguage: 'english' }, [us, { ...de, language }], 95), String(language)).to.include({ result: 'needs-review', reason: 'ambiguous' })
+        }
+        // a best candidate without a language is not known to be the store's
+        expect(pickMatch({ ...demon, storeLanguage: 'english' }, [{ ...us, language: null }, de], 95)).to.include({ result: 'needs-review', reason: 'ambiguous' })
+        expect(pickMatch({ ...demon, storeLanguage: null }, results, 95)).to.include({ result: 'needs-review', reason: 'ambiguous' })
+        expect(pickMatch({ ...demon, storeLanguage: 'klingon' }, results, 95)).to.include({ result: 'needs-review', reason: 'ambiguous' })
+      })
+
+      it('negative: a translation read by the item narrator stays a rival', () => {
+        const best = scoreCandidate(demon, us)
+        const german = scoreCandidate(demon, de)
+        expect(isTranslationOf(best, german, 'english')).to.equal(true)
+        expect(isTranslationOf(best, { ...german, components: { ...german.components, narrator: 1 } }, 'english')).to.equal(false)
+        expect(isTranslationOf({ ...best, components: { ...best.components, narrator: 0.4 } }, { ...german, components: { ...german.components, narrator: 0.3 } }, 'english')).to.equal(true)
+        expect(isTranslationOf(best, german, null)).to.equal(false)
+        expect(isTranslationOf(best, scoreCandidate(demon, { ...us, asin: 'B0OTHERUS1' }), 'english')).to.equal(false)
+      })
     })
 
     it('languageName, expectedLanguage and storesForLanguage', () => {

@@ -577,6 +577,29 @@ describe('AutoPipelineManager', () => {
       expect(stateOf(id)).to.include({ status: 'needs-review', reason: 'match: ambiguous' })
     })
 
+    it('a close translation of the best result makes no ambiguity for an untagged book (Demon Copperhead: the German edition 97 %)', async () => {
+      // the item has no language tag and no narrator: the US store's language (English) tells the two apart
+      bookFinder.results = [candidate({ asin: 'B0ENGLISH1', narrator: 'Charlie Thurston', language: 'English' }), candidate({ asin: 'B0GERMAN01', title: 'Dungeon Crawler Carl (German edition)', narrator: 'Fabian Busch', duration: (T / 60) * 0.981, language: 'German' })]
+      const id = await createItem({ narrators: [] })
+      await addItems([id])
+      await runAll()
+      const state = stateOf(id)
+      expect(state.match).to.include({ result: 'matched', asin: 'B0ENGLISH1', path: 'title-search' })
+      expect(state.match.candidates.map((c) => c.asin)).to.include('B0GERMAN01')
+      expect(state.match.candidates.find((c) => c.asin === 'B0GERMAN01')).to.include({ language: 'german' })
+      expect((await getItem(id)).media.asin).to.equal('B0ENGLISH1')
+    })
+
+    it('a translation that fits the audio better than the store language edition still stops as ambiguous', async () => {
+      // the audio may be the German reading: the English edition, about as close to its runtime, comes within 3 points
+      bookFinder.results = [candidate({ asin: 'B0GERMAN01', narrator: 'Fabian Busch', language: 'German' }), candidate({ asin: 'B0ENGLISH1', narrator: 'Charlie Thurston', duration: (T / 60) * 1.019, language: 'English' })]
+      const id = await createItem({ narrators: [] })
+      await addItems([id])
+      await runAll()
+      expect(stateOf(id)).to.include({ status: 'needs-review', reason: 'match: ambiguous' })
+      expect((await getItem(id)).media.asin).to.equal(null)
+    })
+
     it('never matches an item that already has an ASIN of its library region, and uses that ASIN for the chapters', async () => {
       const id = await createItem({ asin: 'B0MANUAL01' })
       await addItems([id])

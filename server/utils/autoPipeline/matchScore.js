@@ -47,6 +47,8 @@ const CAPS = Object.freeze({
  * @property {string|null} [language] - languageName of the book's language tag
  * @property {string[]} [altTitles] - other local records of the title (folder name, album tag)
  * @property {string[][]} [altAuthors] - other local records of the authors (album artist / artist tags, folders)
+ * @property {string|null} [storeLanguage] - the language the library's Audible store sells (REGION_LANGUAGE), set by the
+ *   pipeline: the audio's language when the book has no language tag (see isTranslationOf)
  */
 
 const uniqueStrings = (values) => [...new Set(values.filter((v) => typeof v === 'string' && v.trim()).map((v) => v.replace(/\s+/g, ' ').trim()))]
@@ -453,6 +455,34 @@ function scoreCandidate(item, candidate) {
 }
 
 /**
+ * A close second candidate that is a translation of the best one, not another edition of the audio: the best one is in
+ * the audio's language, the second one in another known language (Audible lists the German and Italian editions of an
+ * English book in its US store under the same title and author, with a runtime close to the original's). With a
+ * language tag on the item the translation is already capped (CAPS.LANGUAGE); without one the audio's language is the
+ * one the library's Audible store sells (ScoringItem.storeLanguage), which is only enough to tell the two apart, never
+ * to reject a candidate on its own: a best candidate in another language than the store's still needs review when a
+ * candidate in the store's language comes close, and one that is not close is matched as before. A second candidate
+ * whose narrator is closer to the item's narrators than the best one's stays a rival (the audio may be that reading).
+ * Left open: an untagged translation whose runtime is within 1 % of the original's, without narrators, in a store of
+ * another language, takes the store language's edition; the speech check of its Audible chapters is then expected not to
+ * hear their headings in the audio, so the chapters wait for review.
+ *
+ * @param {ReturnType<typeof scoreCandidate>} best
+ * @param {ReturnType<typeof scoreCandidate>} other
+ * @param {string|null} language - the item's language tag, else its store's language (languageName)
+ * @returns {boolean}
+ */
+function isTranslationOf(best, other, language) {
+  if (!isKnownLanguage(language)) return false
+  if (best?.language !== language || !differentLanguages(language, other?.language)) return false
+  // the item's narrator reads the other one better: that is the audio's edition whatever the store sells
+  const mine = best.components?.narrator
+  const theirs = other.components?.narrator
+  if (typeof theirs === 'number' && theirs > (typeof mine === 'number' ? mine : 0)) return false
+  return true
+}
+
+/**
  * Decide on a match.
  *
  * @param {ScoringItem} item
@@ -474,7 +504,8 @@ function pickMatch(item, candidates, minConfidence, maxCandidates = MAX_CANDIDAT
   if (best.score.confidence < minConfidence) {
     return { result: 'needs-review', reason: 'low-confidence', confidence: best.score.confidence, asin: best.score.asin, candidate: null, candidates: top }
   }
-  const rival = scored.find((s) => s.score.asin !== best.score.asin && s.score.confidence >= minConfidence && best.score.confidence - s.score.confidence <= AMBIGUOUS_POINTS)
+  const language = isKnownLanguage(item?.language) ? item.language : isKnownLanguage(item?.storeLanguage) ? item.storeLanguage : null
+  const rival = scored.find((s) => s.score.asin !== best.score.asin && s.score.confidence >= minConfidence && best.score.confidence - s.score.confidence <= AMBIGUOUS_POINTS && !isTranslationOf(best.score, s.score, language))
   if (rival) {
     return { result: 'needs-review', reason: 'ambiguous', confidence: best.score.confidence, asin: best.score.asin, candidate: null, candidates: top }
   }
@@ -721,7 +752,7 @@ function isSameBookOtherRuntime(score, language = null) {
  * An edition whose runtime is within the EDITION cap of the audio's (15 %): the audio is the book, read again, with
  * other front or back matter, or re-released. Further off, the runtime itself says more than "another edition" (an
  * abridgement, or audio that is missing a large part: Nemesis Games 471 of 1087 min), so the review keeps the plain
- * low-confidence reason.
+ * low-confidence reason, or says audio-incomplete when the files also leave a part out (audioCompleteness).
  *
  * @param {ReturnType<typeof scoreCandidate>} score - a candidate for which isSameBookOtherRuntime holds
  * @returns {boolean}
@@ -789,6 +820,7 @@ module.exports = {
   titleNumbers,
   scoreCandidate,
   pickMatch,
+  isTranslationOf,
   regionForLocale,
   fileRegionOf,
   isBlurbSubtitle,
