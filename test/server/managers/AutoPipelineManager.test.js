@@ -1,4 +1,5 @@
 const { expect } = require('chai')
+const { getItemHealth } = require('../../../server/utils/itemHealth')
 const { Sequelize } = require('sequelize')
 const sinon = require('sinon')
 const os = require('os')
@@ -93,7 +94,7 @@ describe('AutoPipelineManager', () => {
     return Promise.resolve({ lines })
   }
 
-  function audioFilesFor(dir, size = 1000, metaTags = {}) {
+  function audioFilesFor(dir, size = 1000, metaTags = {}, fileName = (i) => `part${i}.mp3`) {
     return [0, 1, 2, 3].map((i) => ({
       index: i + 1,
       ino: `ino-${Path.basename(dir)}-${i}`,
@@ -101,25 +102,25 @@ describe('AutoPipelineManager', () => {
       exclude: false,
       mimeType: 'audio/mpeg',
       metaTags: { ...metaTags },
-      metadata: { filename: `part${i}.mp3`, ext: '.mp3', path: `${dir.replace(/\\/g, '/')}/part${i}.mp3`, relPath: `part${i}.mp3`, size }
+      metadata: { filename: fileName(i), ext: '.mp3', path: `${dir.replace(/\\/g, '/')}/${fileName(i)}`, relPath: fileName(i), size }
     }))
   }
 
   const scannerChapters = () => [0, 1, 2, 3].map((i) => ({ id: i, title: `part${i}`, start: i * FILE_SEC, end: (i + 1) * FILE_SEC }))
 
-  function makeDir(name) {
+  function makeDir(name, fileName = (i) => `part${i}.mp3`) {
     const dir = Path.join(metadataDir, 'books', name)
     fs.mkdirSync(dir, { recursive: true })
     for (let i = 0; i < 4; i++) {
-      const f = Path.join(dir, `part${i}.mp3`)
+      const f = Path.join(dir, fileName(i))
       fs.writeFileSync(f, 'x'.repeat(1000))
       fs.utimesSync(f, OLD_MTIME, OLD_MTIME)
     }
     return dir
   }
 
-  async function createItem({ title = 'Dungeon Crawler Carl', asin = null, chapters, dir = itemDir, ebook = false, narrators = ['Jeff Hays'], locale = null, subtitle = null, author = 'Matt Dinniman', relPath = null, metaTags = {} } = {}) {
-    const audioFiles = audioFilesFor(dir, 1000, { ...metaTags, ...(locale ? { tagAudibleLocale: locale } : {}) })
+  async function createItem({ title = 'Dungeon Crawler Carl', asin = null, chapters, dir = itemDir, ebook = false, narrators = ['Jeff Hays'], locale = null, subtitle = null, author = 'Matt Dinniman', relPath = null, metaTags = {}, fileName } = {}) {
+    const audioFiles = audioFilesFor(dir, 1000, { ...metaTags, ...(locale ? { tagAudibleLocale: locale } : {}) }, fileName)
     const book = await Database.bookModel.create({ title, subtitle, asin, audioFiles, tags: [], narrators, genres: [], chapters: chapters || scannerChapters(), duration: T, ebookFile: ebook ? { ino: 'ebook', metadata: { filename: 'b.epub', path: `${dir}/b.epub` }, ebookFormat: 'epub' } : null })
     const libraryFiles = audioFiles.map((af) => ({ ino: af.ino, fileType: 'audio', isSupplementary: null, metadata: af.metadata }))
     const li = await Database.libraryItemModel.create({ title, libraryFiles, mediaId: book.id, mediaType: 'book', libraryId, libraryFolderId: folderId, path: dir.replace(/\\/g, '/'), relPath: relPath || Path.basename(dir), isFile: false, isMissing: false })
@@ -720,7 +721,10 @@ describe('AutoPipelineManager', () => {
     })
 
     describe('the book with another runtime (Full Library: match-duration-mismatch)', () => {
-      const providers = () => bookFinder.search.args.map((a) => a[1])
+      // the first title search of each store (widerSearch's further searches ask no fuzzy searches)
+      const providers = () => bookFinder.search.args.filter((a) => a[6]?.maxFuzzySearches !== 0).map((a) => a[1])
+      // the further searches of widerSearch: only ever in the library's store
+      const widerProviders = () => [...new Set(bookFinder.search.args.filter((a) => a[6]?.maxFuzzySearches === 0).map((a) => a[1]))]
 
       it("a catalogue runtime that is not the audio's: the edition's chapter runtime decides (Invisible Women 720 min, its chapters 564.8)", async () => {
         bookFinder.results = [candidate({ duration: (T / 60) * 1.27, language: 'English' })]
@@ -786,6 +790,7 @@ describe('AutoPipelineManager', () => {
         expect(state.match).to.include({ result: 'needs-review', reason: 'other-edition', asin: ASIN })
         expect(state.match.edition).to.deep.equal({ asin: ASIN, title: 'Dungeon Crawler Carl', narrator: 'Jeff Hays', runtimeMin: 73.33, audioMin: 66.7, diffPct: 10, sameNarrator: 'same', region: 'us' })
         expect(providers()).to.deep.equal(['audible', 'audible.uk', 'audible.ca', 'audible.au', 'audible.in'])
+        expect(widerProviders()).to.deep.equal(['audible'])
         expect((await getItem(id)).media.asin).to.equal(null)
         expect(events('item_updated')).to.have.length(0)
       })
@@ -817,6 +822,52 @@ describe('AutoPipelineManager', () => {
         expect(stateOf(id)).to.include({ status: 'needs-review', reason: 'match: low-confidence' })
         expect(stateOf(id).match.edition).to.equal(undefined)
         expect(providers()).to.have.length(5)
+        expect(widerProviders()).to.deep.equal(['audible'])
+        // the files are part0 to part3, every part there: nothing says the audio is incomplete
+        expect(stateOf(id).match.incomplete).to.equal(undefined)
+      })
+
+      describe('audio-incomplete (Full Library: Nemesis Games holds only "Part 2 - 001" to "- 027", 471 of 1086 min)', () => {
+        const part2 = (i) => `Dungeon Crawler Carl (Unabridged) Part 2 - 00${i + 1}.mp3`
+
+        it('the files are part 2 and the English edition runs 2.3 times longer: review as audio-incomplete, nothing written', async () => {
+          bookFinder.results = [
+            candidate({ asin: 'B0ITALIAN1', title: 'Dungeon Crawler Carl - Il dungeon', duration: (T / 60) * 2.28, language: 'Italian' }),
+            candidate({ duration: (T / 60) * 2.3, language: 'English' })
+          ]
+          bookFinder.chapters = audibleChapters({ runtimeMs: T * 2300 })
+          const id = await createItem({ dir: makeDir('nemesis', part2), fileName: part2 })
+          await addItems([id])
+          await runAll()
+          const state = stateOf(id)
+          expect(state).to.include({ status: 'needs-review', reason: 'match: audio incomplete (67 of 153 min, part 1 missing)' })
+          expect(state.match).to.include({ result: 'needs-review', reason: 'audio-incomplete' })
+          // the English edition, never the translation
+          expect(state.match.incomplete).to.deep.equal({ asin: ASIN, title: 'Dungeon Crawler Carl', narrator: 'Jeff Hays', runtimeMin: 153.3, audioMin: 66.7, missingMin: 86.7, parts: { kind: 'part', present: [2], missing: [1], total: null, source: 'filename' }, region: 'us' })
+          expect(state.match.edition).to.equal(undefined)
+          expect((await getItem(id)).media.asin).to.equal(null)
+          expect(events('item_updated')).to.have.length(0)
+          const li = await getItem(id)
+          const health = getItemHealth({ libraryItem: li, pipelineState: state, scannerChapters: scannerChapters(), processing: false, autoFix: null })
+          expect(health.issues).to.deep.equal(['audio-incomplete', 'chapters-unverified'])
+          expect(health.next).to.equal(null)
+        })
+
+        it('negatives: an edition within the cap (other-edition), another book, or a translation only: never audio-incomplete', async () => {
+          for (const [name, results, factor, reason] of [
+            ['close', [candidate({ duration: (T / 60) * 1.1, language: 'English' })], 1.1, 'other-edition'],
+            ['other-book', [candidate({ title: 'Another Book Entirely', duration: (T / 60) * 2.3, language: 'English' })], 2.3, 'low-confidence'],
+            ['translation', [candidate({ title: 'Dungeon Crawler Carl - Il dungeon', duration: (T / 60) * 2.3, language: 'Italian' })], 2.3, 'low-confidence']
+          ]) {
+            bookFinder.results = results
+            bookFinder.chapters = audibleChapters({ runtimeMs: T * 1000 * factor })
+            const id = await createItem({ dir: makeDir(`neg-${name}`, part2), fileName: part2 })
+            await addItems([id])
+            await runAll()
+            expect(stateOf(id), name).to.include({ status: 'needs-review', reason: `match: ${reason}` })
+            expect(stateOf(id).match.incomplete, name).to.equal(undefined)
+          }
+        })
       })
     })
 

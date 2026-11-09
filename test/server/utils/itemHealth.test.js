@@ -73,6 +73,50 @@ describe('itemHealth', () => {
     expect(health({ asin: 'B0DT4ZPZYG', state: { match: { result: 'needs-review', reason: 'other-edition', confidence: 75, edition } } }).issues).to.not.include('other-edition')
   })
 
+  describe('audio-incomplete (Full Library: Nemesis Games holds only "Part 2", 471 of 1086 min)', () => {
+    const named = (names) => names.map((filename, i) => ({ ...mp3(i), metadata: { ...mp3(i).metadata, filename } }))
+    const part2 = named(['Book (Unabridged) Part 2 - 001.mp3', 'Book (Unabridged) Part 2 - 002.mp3'])
+    const incomplete = { asin: 'B00Y1O1FYG', title: 'Nemesis Games', narrator: 'Jefferson Mays', runtimeMin: 1086, audioMin: 471.3, missingMin: 614.7, parts: { kind: 'part', present: [2], missing: [1], total: null, source: 'filename' }, region: 'us' }
+
+    it('the match step found the audio incomplete: that is the issue, nothing comes next, no match or chapter issue', () => {
+      const result = health({ files: part2, asin: null, chapters: scannerChapters, state: { match: { result: 'needs-review', reason: 'audio-incomplete', confidence: 70, incomplete } } })
+      expect(result.match).to.deep.equal({ asin: null, confidence: 70, reason: 'audio-incomplete', incomplete })
+      expect(result.issues).to.deep.equal(['audio-incomplete', 'chapters-unverified'])
+      expect(result.next).to.equal(null)
+    })
+
+    it('a seek index repair is still offered first', () => {
+      const files = part2.map((f) => ({ ...f, mp3SeekIndex: 'none', mp3Measured: { duration: 1041.24, size: 10, mtimeMs: 20 } }))
+      const result = health({ files, asin: null, chapters: scannerChapters, state: { match: { result: 'needs-review', reason: 'audio-incomplete', confidence: 70, incomplete } } })
+      expect(result.issues).to.deep.equal(['seek-index', 'audio-incomplete', 'chapters-unverified'])
+      expect(result.next).to.equal('repair')
+    })
+
+    it('matched by hand since: the stored verdict no longer speaks for the book', () => {
+      const result = health({ files: part2, asin: 'B00Y1O1FYG', chapters: scannerChapters, state: { match: { result: 'needs-review', reason: 'audio-incomplete', confidence: 70, incomplete } } })
+      expect(result.issues).to.not.include('audio-incomplete')
+      expect(result.match).to.not.have.property('incomplete')
+    })
+
+    it('an ASIN set before: the chapters step fell back from that edition, far longer, and the files leave part 1 out', () => {
+      const source = { kind: 'scanner', fallbackFrom: 'mismatch', asin: ASIN, diffSec: 3000, runtimeSec: 5000, chapters: 40, groups: 40 }
+      const result = health({ files: part2, chapters: scannerChapters, state: { chapters: { source } } })
+      expect(result.issues).to.deep.equal(['audio-incomplete', 'chapters-unverified'])
+      expect(result.match.incomplete).to.deep.include({ asin: ASIN, runtimeMin: 83.3, audioMin: 33.3, parts: { kind: 'part', present: [2], missing: [1], total: null, source: 'filename' } })
+      expect(result.next).to.equal(null)
+    })
+
+    it('negatives: the same fallback with no part missing, or within the edition cap, stays a chapters issue', () => {
+      const source = { kind: 'scanner', fallbackFrom: 'mismatch', asin: ASIN, diffSec: 3000, runtimeSec: 5000, chapters: 40, groups: 40 }
+      const whole = named(['Book Part 1.mp3', 'Book Part 2.mp3'])
+      expect(health({ files: whole, chapters: scannerChapters, state: { chapters: { source } } }).issues).to.include('chapters-coarse').and.not.include('audio-incomplete')
+      const near = { ...source, diffSec: 200, runtimeSec: 2200 }
+      expect(health({ files: part2, chapters: scannerChapters, state: { chapters: { source: near } } }).issues).to.not.include('audio-incomplete')
+      // a plain low-confidence match on the same files stays low-confidence
+      expect(health({ files: part2, asin: null, state: { match: { result: 'needs-review', reason: 'low-confidence', confidence: 70 } } }).issues[0]).to.equal('low-confidence')
+    })
+  })
+
   it('chapter count differs from the Audible source the pipeline looked up', () => {
     const state = { chapters: { source: { kind: 'aligned', asin: ASIN, chapters: 50, runtimeSec: 2000 } } }
     const result = health({ state })
