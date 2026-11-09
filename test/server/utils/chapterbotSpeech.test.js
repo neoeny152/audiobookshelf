@@ -229,7 +229,8 @@ describe('chapterbotSpeech', () => {
     it('allows the plural or possessive of a spelling variant', () => {
       expect(tokenMatch('clares', 'claire')).to.equal(true)
       expect(tokenMatch('quaser', 'quasar')).to.equal(true)
-      expect(tokenMatch('kwasar', 'quasar')).to.equal(false)
+      // "qu" and "kw" are the same letters said (spellingKey)
+      expect(tokenMatch('kwasar', 'quasar')).to.equal(true)
     })
 
     it('allows the singular of a plural title word only after the first title word (assessSpeech), never on its own', () => {
@@ -238,19 +239,52 @@ describe('chapterbotSpeech', () => {
       expect(tokenMatch('no', 'nos')).to.equal(false)
     })
 
-    it('does not match by sound: a name Whisper hears as another spelling is left to a better transcript', () => {
+    it('does not match by sound: a name Whisper hears with other letters is left to a better transcript', () => {
       const pairs = [
         ['laura', 'lora'], // Home is Where the Bodies Are
-        ['emmy', 'emmie'], // Iona Iverson's Rules for Commuting
         ['anne', 'ann'], // The Correspondent
         ['moreno', 'marino'],
         ['arrows', 'eros'], // Smoke Gets in Your Eyes
-        ['gusel', 'ghusl'],
-        ['school', 'skool'],
-        ['sibyl', 'sybil'], // The Correspondent
-        ['desi', 'dezi']
+        ['gusel', 'ghusl'], // a vowel added on top of the silent h: two changes
+        ['desi', 'dezi'], // four letters: spellingKey needs both words longer
+        ['vultig', 'volteeg'], // This Inevitable Ruin: other vowels
+        ['hollards', 'pollards'], // The Frozen River: another first letter
+        ['haddick', 'hattie'],
+        ['laurentia', 'florencia'],
+        ['kazuwou', 'kazuo'],
+        ['charlie', 'charleigh'],
+        ['miquats', 'mickwatts'],
+        // common words: no plural, no other ending, no edit on top of the spelling key
+        ['graze', 'grace'],
+        ['rises', 'rice'],
+        ['birds', 'byrd'],
+        ['carries', 'carey'],
+        ['lorry', 'lori'],
+        ['marry', 'marie'],
+        ['mary', 'marie'],
+        ['rosy', 'rosie'],
+        ['mini', 'minnie'],
+        ['carol', 'carroll'],
+        ['fills', 'phil']
       ]
       for (const [heard, want] of pairs) expect(tokenMatch(heard, want), `${heard} / ${want}`).to.equal(false)
+    })
+
+    it('hears a name spelled with other letters for the same sound (spellingKey, no edit tolerance on top)', () => {
+      const pairs = [
+        ['emmy', 'emmie'], // Iona Iverson's Rules for Commuting
+        ['emmie', 'emmy'],
+        ['nelly', 'nellie'],
+        ['school', 'skool'], // Smoke Gets in Your Eyes ("Deth Skool")
+        ['sibyl', 'sybil'], // The Correspondent
+        ['sibylvan', 'sybilvan'], // "Sibylvan Antwerpstorn" for "Sybil Van Antwerp Stone"
+        ['oberon', 'auberon'], // Memory's Legion
+        ['kwasar', 'quasar'],
+        ['filip', 'philip'],
+        ['darcie', 'darcy'],
+        ['sofia', 'sophia']
+      ]
+      for (const [heard, want] of pairs) expect(tokenMatch(heard, want), `${heard} / ${want}`).to.equal(true)
     })
 
     it('keeps names with other sounds apart', () => {
@@ -396,9 +430,9 @@ describe('chapterbotSpeech', () => {
         expected: { heading: false, late: false, early: false }
       },
       {
-        name: 'not LATE when the heading heard before the start is a different word (Quasar / Kwasar)',
+        name: 'not LATE when the heading heard before the start is a different word (Quasar / Kestrel)',
         title: 'Interlude Quasar',
-        before: 'and that was all. Interlude. Kwasar.',
+        before: 'and that was all. Interlude. Kestrel.',
         after: 'The ship drifted on for days.',
         expected: { heading: false, late: false, early: false }
       },
@@ -580,11 +614,25 @@ describe('chapterbotSpeech', () => {
       },
       // real lab cases (heading-matcher-too-strict): the narrator reads the heading, Whisper writes it another way
       {
-        name: 'Home is Where the Bodies Are: a name mishear ("10. Laura" for "10: Lora") is not matched by sound',
+        name: 'Home is Where the Bodies Are: the list number of "10: Lora" read first is its heading ("10. Laura")',
         title: '10: Lora',
         before: '1999 and 15 year old me is on screen.',
         after: '10. Laura. 1999. The camcorder sits heavily on my shoulder.',
-        expected: { heading: false, heard: 'Chapter 10' }
+        expected: { heading: true, heard: 'Chapter 10' }
+      },
+      {
+        name: 'Home is Where the Bodies Are: another list number read first is another chapter ("11. Laura" for "10: Lora")',
+        title: '10: Lora',
+        before: '1999 and 15 year old me is on screen.',
+        after: '11. Laura. 1999. The camcorder sits heavily on my shoulder.',
+        expected: { heading: false, heard: 'Chapter 11' }
+      },
+      {
+        name: 'a time of day is no list number ("12:30 AM")',
+        title: '12:30 AM',
+        before: 'she said.',
+        after: '12. She ran down the stairs and out of the door.',
+        expected: { heading: false }
       },
       {
         name: 'The Night We Lost Him: "Prolog" for Prologue',
@@ -650,11 +698,11 @@ describe('chapterbotSpeech', () => {
         expected: { heading: false }
       },
       {
-        name: 'Smoke Gets in Your Eyes: "Death School" for "Deth Skool" is not matched by sound (school / skool)',
+        name: 'Smoke Gets in Your Eyes: "Death School" for "Deth Skool" (sch / sk)',
         title: 'Deth Skool',
         before: "The only thing that's certain is that nothing ever is.",
         after: 'Death School A week before I started classes at Cypress College of Mortuary Science',
-        expected: { heading: false }
+        expected: { heading: true }
       },
       {
         name: 'First Lie Wins: "Luca Moreno" for "Lucca Marino"',
@@ -1177,6 +1225,88 @@ describe('chapterbotSpeech', () => {
     it('an accented letter does not split a name into a roman numeral ("Lübeck")', () => {
       expect(tokens('Mr. Theodore N. Lübeck')).to.deep.equal(['mr', 'theodore', 'n', 'lubeck'])
       expect(assessSpeech('Mr. Theodore N. Lübeck', 'Regards.', 'Mr. Theodore N. Lubec, 11 Farnie Road, Arnold Maryland').heading).to.equal(true)
+    })
+  })
+
+  describe('headings read with names, numbers and long titles written differently (heading-matcher-too-strict r2)', () => {
+    const heard = (title, after, before = 'and that was the end of it.') => assessSpeech(title, before, after).heading
+
+    it('tokens: thousands separators, numbers written onto a word, hundreds and thousands, a name after a number', () => {
+      expect(tokens('2,817 Weeks')).to.deep.equal(['2817', 'weeks'])
+      expect(tokens('2817 weeks.')).to.deep.equal(['2817', 'weeks'])
+      expect(tokens('1, 2, 3')).to.deep.equal(['1', '2', '3'])
+      expect(tokens('Log entry, soul22.')).to.deep.equal(['log', 'entry', 'soul22'])
+      expect(tokens('the 1940s, 2nd floor')).to.deep.equal(['the', '1940s', '2th', 'floor'])
+      expect(tokens('A Guest for One Hundred Years')).to.deep.equal(['a', 'guest', 'for', '100', 'years'])
+      expect(tokens('one hundred and twenty one')).to.deep.equal(['121'])
+      expect(tokens('nineteen hundred')).to.deep.equal(['1900'])
+      expect(tokens('two thousand twelve')).to.deep.equal(['2012'])
+      expect(tokens('three thousand four hundred and five')).to.deep.equal(['3405'])
+      // never across clause punctuation
+      expect(tokens('One. Hundreds of them')).to.deep.equal(['1', 'hundreds', 'of', 'them'])
+      expect(tokens('two thousand. Twelve more')).to.deep.equal(['2000', '12', 'more'])
+      // "Chapter 9 - Liv": a name after the number, not the numeral 54
+      expect(tokens('Chapter 9 - Liv')).to.deep.equal(['chapter', '9', 'liv'])
+      expect(tokens('Chapter XII')).to.deep.equal(['chapter', '12'])
+      expect(tokens('Part IV')).to.deep.equal(['part', '4'])
+    })
+
+    it('hears the real headings of the affected books', () => {
+      const cases = [
+        ['You Killed Me First', 'Chapter 9 - Liv', 'Chapter 9 Live Anudge Brandon in the ribs with just enough elbow force'],
+        ['You Killed Me First', 'Chapter 19 - Liv', 'CHAPTER 19 LIVE Brandon and the kids are in this snoke when I return home.'],
+        ['Home is Where the Bodies Are', '32: Lora', '32 Laura December 16th 1999'],
+        ['Iona Iverson', 'Emmie', 'Emmy. Emmy was feeling far too shaky to go straight to the office, so'],
+        ['Iona Iverson', 'Emmie', 'ME 805 Hampton Court to Waterloo ME missed Toby'],
+        ['Iona Iverson', 'Emmie', 'M .E. 808. Thamesditten to Waterloo M .E. took the pie out of the oven'],
+        ["Memory's Legion", 'Auberon', 'Oberon. The old man leaned back in his chair, ran his tongue over his teeth'],
+        ['The Correspondent', 'Sybil Vanantwerp', 'Sibyl Van Antwerp 17 Farnie Road Arnold Marland 2-1-0-1-2'],
+        ['The Correspondent', 'Sybil Van Antwerp Stone', 'Sibylvan Antwerpstorn, 17 Farenty Road, Arnold, Maryland, 2-1-0-1-2'],
+        ['Witchcraft for Wayward Girls', '2,817 Weeks', '2817 weeks. Baby is 54 years old this week.'],
+        ['Heart of Glass', 'Criminal Confessions, Season 7: The Carnival Killer: Episode 1', 'Criminal Confessions. Season 7.'],
+        ['The Frozen River', "Pollard's Tavern: Friday, March 5", 'Hollards Tavern Friday, March 5 James Wall gives Brutus a longing glance'],
+        ['The Island of Sea Women', 'A Guest for One Hundred Years', 'a guest for 100 years. 1972 to 1975. Sit, sit!'],
+        ['The Martian', 'Log Entry: Sol 10', "Log entry, Solten. Well, I've done three EVAs and haven't found any hint"],
+        ['The Martian', 'Log Entry: Sol 22', 'Log entry, soul22. Wow, things really came along.'],
+        ['The Martian', 'Log Entry: Sol 32', 'Chapter 4. Log Entry, Soul32. So, I ran into a bunch of problems with my water plan.'],
+        ['The Martian', 'Audio Log Transcript: Sol 119 (5)', "Audio log transcript, soul one nineteen, five. It's been fifteen minutes"],
+        ['The Martian', 'Audio Log Transcript: Sol 119 (6)', 'Audio log transcript, Sol 1196. Cutting the arm off suit was easy'],
+        ['The Martian', 'Log Entry: Sol 498 (2)', "Log entry, sole 4982. I had an EVA and things aren't too bad."],
+        ['Leviathan Falls', 'Interlude 1 - The Dreamer', 'Interlude the dreamer, the dreamer dreams, and her dream carries her and hers.'],
+        ['Leviathan Falls', 'Interlude 5 - The Dreamers', 'Interlude. The Dreamers. The Dreamer Dreams. And his dream is unlike...']
+      ]
+      for (const [book, title, after] of cases) expect(heard(title, after), `${book}: ${title} <- ${after}`).to.equal(true)
+    })
+
+    it('still keeps other headings, other numbers and prose apart', () => {
+      const cases = [
+        // numbers stay exact: another sol, digits that do not write the number, numbers split by a full stop
+        ['Log Entry: Sol 196', 'Log entry, Soul 1996. I fucked up.'],
+        ['Audio Log Transcript: Sol 119 (7)', 'Audio log transcript, soul197. Okay I have been thinking some more.'],
+        ['Log Entry: Sol 10', 'Log entry, Soltwelve. Well, I have done three EVAs.'],
+        ['Log Entry: Sol 10', 'Log entry, often. Well, I have done three EVAs.'],
+        ['Chapter 23', 'Chapter 2. 3 days later she was gone.'],
+        ['Dec. 25, 2012', 'December 25, 2013. Give Ms. Van Antwerp. Merry Christmas!'],
+        // another index number read after the heading word is another interlude
+        ['Interlude 1 - The Dreamer', 'Interlude 2, the dreamer. The dreamer dreams.'],
+        ['Interlude 1 - The Dreamer', 'Interlude. The sleeper wakes and walks away.'],
+        // a title read only in part: not when the clip goes on with other words, nor a letter cut before its date
+        ['Criminal Confessions, Season 7: The Carnival Killer: Episode 1', 'Criminal Confessions. Season 7. She walked into the station that night.'],
+        ['Criminal Confessions, Season 7: The Carnival Killer: Episode 1', 'Criminal Confessions. Season 8.'],
+        ['Letter from Mom: June 3, 2012', 'Letter from Mom.'],
+        // one letter off only in long words, never a short one
+        ['Bell Tavern: Friday, March 5', 'Hell Tavern, Friday, March 5'],
+        // capital letters that say no title word, and the pronoun
+        ['Emmie', 'Me. It was late when we got home.'],
+        ['Okay', 'OK then, let us go.'],
+        ['Teva', 'TV was on all night.'],
+        // common words one normalised letter from a name
+        ['Blake', 'Black coffee, no sugar, she said.'],
+        ['Grace', 'Grease on his hands again.'],
+        ['Gordon', 'The garden was quiet.'],
+        ['Pastor', 'Pester him all you like.']
+      ]
+      for (const [title, after] of cases) expect(heard(title, after), `${title} <- ${after}`).to.equal(false)
     })
   })
 

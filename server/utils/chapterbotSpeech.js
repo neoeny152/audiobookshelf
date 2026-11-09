@@ -17,7 +17,8 @@
  *
  * Two deliberate differences from the script, which compares substrings of the joined tokens:
  * - title words are matched against the transcript as whole words ("Chapter 1" is not heard in "chapter 12")
- * - title words are tolerant to spelling (Whisper writes "Clare" for "Claire", "Ava" for "Eva"; no matching by sound),
+ * - title words are tolerant to spelling (Whisper writes "Clare" for "Claire", "Ava" for "Eva", "Emmy" for "Emmie",
+ *   "Sibyl" for "Sybil"; no matching by sound, see spellingKey),
  *   to words run together or split up ("Dreamhouse" for "Dream House") and to number forms ("11th" / "Eleventh",
  *   "1981 to 1982" / "1981-1982"): see tokens, tokenMatch and findTokens. Numbers always match exactly, and so does
  *   the heading word of a heading title ("chapter", "part"): only the words after it (the name in "Interlude Quasar")
@@ -191,12 +192,72 @@ function plainLetters(s) {
  * @returns {{w: string, stop: boolean}[]}
  */
 function rawWords(s) {
-  const str = plainLetters(s).toLowerCase().replace(/[’']/g, '')
+  const str = plainLetters(s)
+    .toLowerCase()
+    .replace(/[’']/g, '')
+    // a thousands separator is part of the number ("2,817 Weeks" is read and transcribed "2817 weeks")
+    .replace(/(\d),(?=\d{3}(?!\d))/g, '$1')
   const found = []
   const re = /[a-z0-9]+/g
   let m
   while ((m = re.exec(str))) found.push({ w: m[0], start: m.index, end: m.index + m[0].length })
   return found.map((f, k) => ({ w: f.w, stop: /[.,;:!?…—–]/.test(str.slice(f.end, k + 1 < found.length ? found[k + 1].start : str.length)) }))
+}
+
+/**
+ * A number below 100 read out from arr[k] ("seven", "twenty one"), as tokens reads it.
+ *
+ * @param {{w: string, stop: boolean}[]} arr - from rawWords
+ * @param {number} k
+ * @returns {{n: number, last: number}|null} last: index of its last word
+ */
+function smallNumberAt(arr, k) {
+  const w = arr[k] && arr[k].w
+  if (!(w in NUMBER_WORDS)) return null
+  const next = arr[k + 1] && arr[k + 1].w
+  if (NUMBER_WORDS[w] >= 20 && !arr[k].stop && next in NUMBER_WORDS && NUMBER_WORDS[next] < 10) return { n: NUMBER_WORDS[w] + NUMBER_WORDS[next], last: k + 1 }
+  return { n: NUMBER_WORDS[w], last: k }
+}
+
+/**
+ * The rest of a number read out with "hundred" or "thousand" after the number words that end at arr[last] (worth n):
+ * "one hundred", "one hundred and two", "two thousand twelve", "three thousand four hundred". Never across clause
+ * punctuation ("One. Hundreds of them" stays "1").
+ *
+ * @param {{w: string, stop: boolean}[]} arr - from rawWords
+ * @param {number} last
+ * @param {number} n
+ * @returns {{n: number, last: number}|null} null when no "hundred" or "thousand" follows
+ */
+function largeNumberAt(arr, last, n) {
+  const at = (k) => (arr[k] ? arr[k].w : undefined)
+  // "<n> hundred [and] [<rest>]" from arr[last] on
+  const hundreds = (value, end) => {
+    if (!(value > 0 && value < 100) || arr[end].stop || at(end + 1) !== 'hundred') return null
+    let k = end + 2
+    end++
+    if (!arr[end].stop && at(k) === 'and' && !arr[k].stop && at(k + 1) in NUMBER_WORDS) k++
+    const rest = arr[k - 1].stop ? null : smallNumberAt(arr, k)
+    return rest ? { n: value * 100 + rest.n, last: rest.last } : { n: value * 100, last: end }
+  }
+  let used = false
+  let cur = { n, last }
+  const h = hundreds(n, last)
+  if (h) {
+    cur = h
+    used = true
+  }
+  if (cur.n < 1000 && !arr[cur.last].stop && at(cur.last + 1) === 'thousand') {
+    const thousands = cur.n * 1000
+    let end = cur.last + 1
+    let k = end + 1
+    if (!arr[end].stop && at(k) === 'and' && !arr[k].stop && at(k + 1) in NUMBER_WORDS) k++
+    let rest = arr[k - 1].stop ? null : smallNumberAt(arr, k)
+    if (rest) rest = hundreds(rest.n, rest.last) || rest
+    cur = rest ? { n: thousands + rest.n, last: rest.last } : { n: thousands, last: end }
+    used = true
+  }
+  return used ? cur : null
 }
 
 /**
@@ -207,7 +268,9 @@ function rawWords(s) {
  * day"; an ordinal word right after "chapter", "part", "book" or "volume" stays a word: "Chapter Second Thoughts" is
  * not "Chapter 2"), roman numerals ("xii" -> "12", a lone "i" only after "chapter", "part", "book" or "volume"),
  * leading zeros, abbreviated months next to a number (MONTH_ABBREVIATIONS), spelling variants (CANONICAL_WORDS), and a
- * range read out ("1981 to 1982" -> "1981", "1982") normalised.
+ * range read out ("1981 to 1982" -> "1981", "1982") normalised. Numbers read with "hundred" or "thousand" are one number
+ * ("One Hundred Years" -> "100", "two thousand twelve" -> "2012"), a thousands separator is part of the number
+ * ("2,817" -> "2817"), and a roman numeral right after a number is a word ("Chapter 9 - Liv" -> "chapter", "9", "liv").
  *
  * @param {string} s
  * @returns {string[]}
@@ -235,11 +298,19 @@ function tokens(s) {
         out.push(ordinal(n, from, i))
         continue
       }
+      // "one hundred", "one hundred and two", "two thousand twelve": the number they make ("A Guest for One Hundred
+      // Years" is transcribed "a guest for 100 years"), never across clause punctuation
+      const big = largeNumberAt(arr, i, n)
+      if (big) {
+        n = big.n
+        i = big.last
+      }
       out.push(String(n))
     } else if (w in ORDINAL_WORDS && !(i > 0 && LONE_I_AFTER.has(at(i - 1)))) {
       // "the eleventh", "June second"; but "Chapter Second Thoughts" is no "Chapter 2"
       out.push(ordinal(ORDINAL_WORDS[w], i, i))
-    } else if ((ROMAN_RE.test(w) && w.length <= 7 && w !== 'i') || (w === 'i' && i > 0 && LONE_I_AFTER.has(at(i - 1)))) {
+    } else if ((ROMAN_RE.test(w) && w.length <= 7 && w !== 'i' && !(w.length > 1 && /^\d+$/.test(out[out.length - 1] || ''))) || (w === 'i' && i > 0 && LONE_I_AFTER.has(at(i - 1)))) {
+      // a numeral right after a number is a name, not a second number: "Chapter 9 - Liv" (Liv, not 54)
       out.push(String(romanToInt(w)))
     } else {
       const m = w.match(/^0*(\d+)(st|nd|rd|th)?$/)
@@ -459,8 +530,68 @@ function spellingMatch(heard, want, heardWord) {
   }
   // the plural or possessive of a spelling variant ("Clare's" for "Claire")
   const h = heard.endsWith('s') && !want.endsWith('s') ? heard.slice(0, -1) : heard
-  if (consonantSkeleton(h) !== consonantSkeleton(want)) return false
-  return 1 - editDistance(h, want) / Math.max(h.length, want.length) >= FUZZY_MIN_SIMILARITY
+  if (similarSpelling(h, want)) return true
+  // the spelling-normalised words (spellingKey) the same, for words of four letters or more, with no edit and no
+  // plural on top: the normalising itself brings common words one letter from a name ("black" -> "blak" / "Blake")
+  if (Math.min(heard.length, want.length) < SPELLING_KEY_MIN_LENGTH) return false
+  return spellingKey(heard) === spellingKey(want) || nameEndingVariant(heard, want)
+}
+
+/**
+ * The same name with its last sound written -y or -ie ("Emmy" / "Emmie", "Nelly" / "Nellie"): the same letters before
+ * it, at least three and ending in two consonants. Only these two endings, so "mini" / "Minnie", "lorry" / "Lori",
+ * "marry" / "Marie", "Mary" / "Marie" and "rosy" / "Rosie" stay apart.
+ *
+ * @param {string} heard
+ * @param {string} want
+ * @returns {boolean}
+ */
+function nameEndingVariant(heard, want) {
+  const stem = (w) => (w.endsWith('ie') ? w.slice(0, -2) : w.endsWith('y') ? w.slice(0, -1) : null)
+  const a = stem(heard)
+  const b = stem(want)
+  // the stem ends in two consonants ("Emm-", "Nell-", "Darc-"): "Mary" / "Marie" or "rosy" / "Rosie" stay apart
+  return a !== null && a === b && a.length >= 3 && heard !== want && /[^aeiouy]{2}$/.test(a)
+}
+
+/** Same consonants (consonantSkeleton) and an edit distance similarity of at least FUZZY_MIN_SIMILARITY */
+function similarSpelling(a, b) {
+  if (consonantSkeleton(a) !== consonantSkeleton(b)) return false
+  return 1 - editDistance(a, b) / Math.max(a.length, b.length) >= FUZZY_MIN_SIMILARITY
+}
+
+/** spellingKey only applies when both words have at least this many letters (never "Kate" / "cat") */
+const SPELLING_KEY_MIN_LENGTH = 4
+
+/**
+ * A word with its spelling normalised where names are written two ways with the same letters said: "sch" / "sk"
+ * ("Skool" / "School"), "ph" / "f" ("Sophia" / "Sofia"), "ck" / "k", "qu" / "kw" ("Quasar" / "Kwasar"), y / i
+ * ("Sybil" / "Sibyl"), a first "au" as o ("Auberon" / "Oberon"). tokenMatch only takes two words whose keys are the
+ * same, with no edit tolerance and no plural on top, so it is no sound match: any other letter still keeps words apart
+ * ("Gordon" / "garden", "Pastor" / "pester", "Laura" / "lower", "Blake" / "black", "Grace" / "graze", "Rice" /
+ * "rises", "Carroll" / "carol").
+ *
+ * @param {string} w - lower case letters
+ * @returns {string}
+ */
+function spellingKey(w) {
+  return w.replace(/sch/g, 'sk').replace(/ph/g, 'f').replace(/ck/g, 'k').replace(/qu/g, 'kw').replace(/^au/, 'o').replace(/y/g, 'i')
+}
+
+/**
+ * How letters said one after the other sound, for spelledAsLettersAt only: spellingKey plus hard c as k, soft c and z
+ * as s, doubled letters single and the name endings -ie / -y / -ey / -ee as one ("em" + "ee" -> "emi" = "Emmie").
+ *
+ * @param {string} w - lower case letters
+ * @returns {string}
+ */
+function lettersSoundKey(w) {
+  return spellingKey(w)
+    .replace(/c(?=[ei])/g, 's')
+    .replace(/c/g, 'k')
+    .replace(/z/g, 's')
+    .replace(/(?:ie|ei|ee|i)$/, 'i')
+    .replace(/(.)\1+/g, '$1')
 }
 
 /** Words Whisper writes for a number of the same sound ("TO: ..." heard as "2.", "a year ago" for "1 Year Ago") */
@@ -479,7 +610,9 @@ const NUMBER_HOMOPHONES = Object.freeze({ to: '2', too: '2', for: '4', won: '1',
  * - five letters or more: the same consonants (consonantSkeleton) and a normalised edit distance similarity of at
  *   least FUZZY_MIN_SIMILARITY ("Claire" / "Clare", "Katherine" / "Catherine"); "Night" / "right", "Father" /
  *   "rather", "Letter" / "better" stay apart
- * No matching by sound: names that Whisper hears as another word ("Laura" / "Lora", "Moreno" / "Marino") are left to
+ * - four letters or more: the same spellingKey, i.e. the same letters said written another way ("Emmy" / "Emmie",
+ *   "Sibyl" / "Sybil", "School" / "Skool", "Oberon" / "Auberon"), with no edit tolerance on top
+ * No matching by sound: names that Whisper hears with other letters ("Laura" / "Lora", "Moreno" / "Marino") are left to
  * a better transcript, since a sound rule also hears names in everyday words ("Kate" / "cat", "Rose" / "rows").
  *
  * @param {string} heard - token from the transcript
@@ -593,7 +726,14 @@ function missedWordFits(hay, at, title, k) {
   const h = hay[at]
   if (at < 0 || h === undefined) return true
   for (let j = k + 1; j < title.length; j++) if (wordMatches(hay, at, title, j).length) return true
-  return h[0] === title[k][0]
+  return h[0] === title[k][0] || oneLetterOff(h, title[k])
+}
+
+/** A long word heard with one letter changed, added or dropped ("Hollards" for "Pollard's") */
+const ONE_LETTER_OFF_MIN_LENGTH = 6
+
+function oneLetterOff(heard, want) {
+  return /^[a-z]+$/.test(heard) && /^[a-z]+$/.test(want) && Math.min(heard.length, want.length) >= ONE_LETTER_OFF_MIN_LENGTH && editDistance(heard, want) === 1
 }
 
 /** A longer title is heard when most of its words are heard in order (titleMostlyHeard) */
@@ -955,7 +1095,8 @@ const DROPPED_HEADING_LEAD = 2
  * @returns {string[]}
  */
 function titleTokens(title) {
-  const tt = tokens(String(title || '').replace(/^\s*\d+\.\s*/, '')).filter((t) => !TITLE_STOP.has(t))
+  // digits written onto a word are split off the same way as in the speech ("part1" from a file name / "Part 1")
+  const tt = tokens(unglueNumbers(String(title || '').replace(/^\s*\d+\.\s*/, ''))).filter((t) => !TITLE_STOP.has(t))
   return tt.length === 1 && tt[0] === 'i' ? ['1'] : tt
 }
 
@@ -1006,13 +1147,162 @@ function numberAtClause(after, n, headingWord) {
 function titleNumbersHeard(hay, at, titleTok, from) {
   if (at < 0) return false
   let i = at + 1
-  for (const t of titleTok.slice(from)) {
-    if (!/^\d+(?:th)?$/.test(t)) continue
-    while (i < hay.length && hay[i] !== t) i++
-    if (i >= hay.length) return false
-    i++
+  const numbers = []
+  titleTok.forEach((t, k) => {
+    if (k >= from && /^\d+(?:th)?$/.test(t)) numbers.push(k)
+  })
+  for (let j = 0; j < numbers.length;) {
+    let m = null
+    while (i < hay.length && !(m = numberHeardAt(hay, i, titleTok, numbers, j))) i++
+    if (!m) return false
+    i += m.heard
+    j += m.title
   }
   return true
+}
+
+/** The number words of 1 to 99 run together ("ten", "twentytwo"), for a number Whisper writes onto the word before it */
+const SPELLED_NUMBERS = (() => {
+  const out = new Map()
+  const entries = Object.entries(NUMBER_WORDS)
+  for (const [w, n] of entries) out.set(String(n), w)
+  for (const [tens, t] of entries) if (t >= 20) for (const [unit, u] of entries) if (u < 10) out.set(String(t + u), tens + unit)
+  return out
+})()
+
+/**
+ * How the title number titleTok[numbers[j]] is heard at hay[i] (titleNumbersHeard), every digit exact:
+ * - as itself
+ * - run together with the title numbers right after it ("Sol 1196" for "Sol 119 (6)", "sole 4982" for "Sol 498 (2)")
+ * - as numbers read one after the other that write it ("soul one nineteen, five" for "Sol 119 (5)": "1", "19"), each
+ *   one after the first of two digits or more, so "Chapter 2. 3 days later" does not write a 23
+ * - as its number word run onto the title word before it ("Log entry, Solten" for "Sol 10")
+ *
+ * @param {string[]} hay
+ * @param {number} i
+ * @param {string[]} titleTok
+ * @param {number[]} numbers - indexes of the title numbers still to hear
+ * @param {number} j - the one to hear now
+ * @returns {{heard: number, title: number}|null}
+ */
+function numberHeardAt(hay, i, titleTok, numbers, j) {
+  const t = titleTok[numbers[j]]
+  const h = hay[i]
+  if (h === t) return { heard: 1, title: 1 }
+  const digits = (x) => /^\d+$/.test(x || '')
+  if (!digits(t)) return null
+  if (digits(h)) {
+    // title numbers written as one: the following title tokens have to be numbers too
+    let joined = t
+    for (let m = 1; j + m < numbers.length && numbers[j + m] === numbers[j] + m && digits(titleTok[numbers[j + m]]); m++) {
+      joined += titleTok[numbers[j + m]]
+      if (joined === h) return { heard: 1, title: m + 1 }
+      if (joined.length >= h.length) break
+    }
+    // heard numbers that write the title number
+    let written = h
+    for (let m = 1; digits(hay[i + m]) && hay[i + m].length >= 2 && written.length < t.length; m++) {
+      written += hay[i + m]
+      if (written === t) return { heard: m + 1, title: 1 }
+    }
+    return null
+  }
+  const spelled = SPELLED_NUMBERS.get(t)
+  const wordBefore = titleTok[numbers[j] - 1]
+  if (spelled && wordBefore && /^[a-z]+$/.test(h) && h.endsWith(spelled)) {
+    const stem = h.slice(0, -spelled.length)
+    if (stem.length >= JOIN_PART_MIN && /^[a-z]+$/.test(wordBefore) && tokenMatch(stem, wordBefore)) return { heard: 1, title: 1 }
+  }
+  return null
+}
+
+/**
+ * Where a numbered heading is read without its number (assessSpeech): the heading word ("interlude"), the next word not
+ * a number, and the rest of the title right after it, e.g. "Interlude 1 - The Dreamer" read as "Interlude, the
+ * dreamer". The rest has to be words (no numbers) with one of four letters or more; another number read after the
+ * heading word ("Interlude 2, the dreamer") is another heading. -1 when it is not heard.
+ *
+ * @param {string[]} hay - transcript tokens, stop words dropped
+ * @param {string[]} titleTok - all title tokens, stop words dropped
+ * @returns {number}
+ */
+function unnumberedHeadingAt(hay, titleTok) {
+  const rest = titleTok.slice(2)
+  if (!HEADING_WORD_RE.test(titleTok[0] || '') || !/^\d+$/.test(titleTok[1] || '') || !rest.length) return -1
+  if (!rest.every((t) => /^[a-z]+$/.test(t)) || !rest.some((t) => t.length >= 4)) return -1
+  for (let p = 0; p <= HEARD_MAX_LEAD_WORDS && p < hay.length; p++) {
+    if (hay[p] !== titleTok[0] || /^\d/.test(hay[p + 1] || '')) continue
+    if (findTokens(hay.slice(p + 1, p + 1 + rest.length * JOIN_MAX), rest) === 0) return p
+  }
+  return -1
+}
+
+/** A title read only in part (titlePrefixHeard) needs this many of its words heard, and this many left unheard */
+const PREFIX_MIN_HEARD = 3
+const PREFIX_MIN_LEFT = 2
+
+/**
+ * Whether the whole clip is the first words of a long title, in order (wordMatches each), with nothing else said: a
+ * podcast-style heading that the clip ends in the middle of ("Criminal Confessions. Season 7." for "Criminal
+ * Confessions, Season 7: The Carnival Killer: Episode 1", the rest read after a jingle). At least PREFIX_MIN_HEARD title
+ * words heard and PREFIX_MIN_LEFT left, among them a word of four letters or more that is not a month name, so a letter
+ * heading cut short before its date ("December 25" for "December 25, 2012") is not heard.
+ *
+ * @param {string[]} hay - all transcript tokens of the clip, stop words dropped
+ * @param {string[]} titleTok - all title tokens, stop words dropped
+ * @returns {boolean}
+ */
+function titlePrefixHeard(hay, titleTok) {
+  if (hay.length < 2 || titleTok.length < PREFIX_MIN_HEARD + PREFIX_MIN_LEFT) return false
+  let i = 0
+  let k = 0
+  while (i < hay.length) {
+    const m = wordMatches(hay, i, titleTok, k)[0]
+    if (!m) return false
+    i += m.heard
+    k += m.title
+  }
+  const left = titleTok.slice(k)
+  return k >= PREFIX_MIN_HEARD && left.length >= PREFIX_MIN_LEFT && left.some((t) => /^[a-z]{4,}$/.test(t) && !MONTH_NAMES.has(t))
+}
+
+/** How letters are said, for a name Whisper writes as the letters it sounds like ("ME" for "Emmie") */
+const LETTER_NAMES = Object.freeze({ a: 'ay', b: 'bee', c: 'see', d: 'dee', e: 'ee', f: 'ef', g: 'gee', h: 'aitch', j: 'jay', k: 'kay', l: 'el', m: 'em', n: 'en', o: 'oh', p: 'pee', q: 'cue', r: 'ar', s: 'es', t: 'tee', u: 'you', v: 'vee', x: 'ex', z: 'zee' })
+
+/**
+ * Where a one word title of four letters or more is heard as two capital letters that say it (assessSpeech): "ME" or
+ * "M.E." for "Emmie" (em-ee), "LV" for "Elvie". The letters said have to give the same spellingKey as the title word, so "TV",
+ * "OK" or "US" are no name. Only upper case pairs in the transcript count (an initialism, not the word "me"). -1 when
+ * it is not heard.
+ *
+ * @param {string} after - the after clip as transcribed (case kept)
+ * @param {string} want - the title token
+ * @returns {number} the word position
+ */
+function spelledAsLettersAt(after, want) {
+  if (!/^[a-z]{4,}$/.test(want)) return -1
+  const key = lettersSoundKey(want)
+  const found = String(after || '').match(/[A-Za-z0-9]+/g) || []
+  for (let p = 0; p <= HEARD_MAX_LEAD_WORDS && p < found.length; p++) {
+    // "ME", or the letters one by one: "M.E.", "M .E."
+    const w = /^[A-Z]{2}$/.test(found[p]) ? found[p] : /^[A-Z]$/.test(found[p]) && /^[A-Z]$/.test(found[p + 1] || '') ? found[p] + found[p + 1] : null
+    if (!w) continue
+    const letters = [...w.toLowerCase()]
+    if (!letters.every((c) => c in LETTER_NAMES)) continue
+    if (lettersSoundKey(letters.map((c) => LETTER_NAMES[c]).join('')) === key) return p
+  }
+  return -1
+}
+
+/**
+ * A transcript with the digits Whisper writes onto the word before them split off ("Log entry, soul22." for "Sol 22",
+ * "Soul67"). Only for the speech: a file or title name such as "Red Rising-Part01" keeps its own tokens.
+ *
+ * @param {string} text
+ * @returns {string}
+ */
+function unglueNumbers(text) {
+  return String(text || '').replace(/([A-Za-z])(?=\d)/g, '$1 ')
 }
 
 /**
@@ -1039,9 +1329,9 @@ function assessSpeech(title, before, after, { atEnd = false } = {}) {
   // heading words of this chapter, e.g. "chapter 12", "interlude quasar", "prologue" (a list index like "3. " is not read out)
   const allTitleTok = titleTokens(title)
   const tt = allTitleTok.slice(0, 2)
-  const tailTok = tokens(tail)
-  const headTok = tokens(head3)
-  const afterTok = tokens(aw.slice(0, 25).join(' '))
+  const tailTok = tokens(unglueNumbers(tail))
+  const headTok = tokens(unglueNumbers(head3))
+  const afterTok = tokens(unglueNumbers(aw.slice(0, 25).join(' ')))
 
   // the transcript words before the heading (a short lead-in like "Heat 2 of 7." is part of the heading)
   // the heading word itself ("chapter", "part") is matched exactly; only the words after it are spelling tolerant
@@ -1078,13 +1368,21 @@ function assessSpeech(title, before, after, { atEnd = false } = {}) {
   const droppedAt = titleNumbersHeard(hay, droppedFound, dropped, 2) ? droppedFound : -1
   // many narrators read "Chapter 2: Allison" as "2. Allison": the chapter's number alone, as the first word, counts too
   // so does the list number of "5. Kaz" read as "5. Caz" (Whisper spells the name differently)
-  const listNumber = String(title || '').match(/^\s*0*(\d+)\.\s*\S/)
+  // ...or a list number with a colon ("10: Lora" read as "10. Laura.")
+  const listNumber = String(title || '').match(/^\s*0*(\d+)(?:\.\s*|:\s+)\S/)
   const headingNumber = NUMBERED_HEADING_RE.test(tt[0] || '') && /^\d+$/.test(tt[1] || '') ? tt[1] : null
   const numberFirst = (!!headingNumber && (afterTok[0] === headingNumber || numberAtClause(after, headingNumber, tt[0]))) || (!!listNumber && afterTok[0] === listNumber[1])
   // ...and another number read out first is another chapter, whatever the name after it ("3. Clare" is not "2. Claire")
   const otherNumberFirst = !!listNumber && /^\d+$/.test(afterTok[0] || '') && afterTok[0] !== listNumber[1] && !!heardHeading(after)
   const atStart = (k) => k >= 0 && k <= HEARD_MAX_LEAD_WORDS
-  const heading = (atStart(keyAt) || atStart(keyAtAll) || atStart(mostlyAt) || (droppedAt >= 0 && droppedAt <= DROPPED_HEADING_LEAD) || numberFirst || compositeHeard(title, afterTok)) && !early && !otherNumberFirst
+  // the index number of a numbered heading left out: "Interlude 1 - The Dreamer" read as "Interlude, the dreamer"
+  const unnumberedAt = isHeadingTitle ? unnumberedHeadingAt(hay, allTitleTok) : -1
+  // a long title read as far as the clip's speech goes: "Criminal Confessions, Season 7: The Carnival Killer: Episode 1"
+  // with only "Criminal Confessions. Season 7." in the clip
+  const prefixHeard = aw.length <= 25 && titlePrefixHeard(hay, allTitleTok)
+  // a one word title heard as its letters: "Emmie" transcribed "ME" (em-ee)
+  const lettersAt = allTitleTok.length === 1 ? spelledAsLettersAt(after, allTitleTok[0]) : -1
+  const heading = (atStart(keyAt) || atStart(keyAtAll) || atStart(mostlyAt) || atStart(unnumberedAt) || atStart(lettersAt) || prefixHeard || (droppedAt >= 0 && droppedAt <= DROPPED_HEADING_LEAD) || numberFirst || compositeHeard(title, afterTok)) && !early && !otherNumberFirst
 
   // a start flagged LATE or EARLY is not where the speech check listened for, so what it heard there may be the
   // neighbouring chapter ("End of chapter three. ... Chapter four.")
