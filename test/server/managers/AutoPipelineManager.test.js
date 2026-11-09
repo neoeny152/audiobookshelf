@@ -989,6 +989,61 @@ describe('AutoPipelineManager', () => {
       expect(stateOf(id).chapters.appliedHash).to.equal(chapterPlan.chaptersHash(files))
     })
 
+    // We'll Prescribe You a Cat, The Heaven & Earth Grocery Store, Zodiac Academy 8.5: the files' embedded chapters are
+    // Audible's own list (an aligned source, runtime a few ms off); the check finds them right and keeps them
+    const filesAreAudibles = () => {
+      bookFinder.chapters = audibleChapters({ starts: [0, 1000, 2000, 3000], titles: ['part0', 'part1', 'part2', 'part3'] })
+      pauses = [1000, 2000, 3000].map((t) => [t - 2, t + 0.5])
+      speech.headingFor = (start) => `part${Math.round(start / FILE_SEC)}`
+    }
+    const needsWork = async (id) => (await manager.findNeedsWork(await Database.libraryModel.findByPk(libraryId), { checkCanAccessLibraryItem: () => true })).find((i) => i.libraryItemId === id)
+
+    it('file chapters equal to an aligned Audible list, checked and kept: the pipeline\'s from now on, not chapters from the files', async () => {
+      filesAreAudibles()
+      const id = await createItem({ asin: ASIN })
+      await setLibrarySettings({ autoEpub: false })
+      expect((await needsWork(id)).issues).to.deep.equal(['chapters-from-files'])
+      await addItems([id])
+      await runAll()
+      expect(stateOf(id).status).to.equal('done')
+      expect(stateOf(id).chapters.source).to.include({ kind: 'aligned', asin: ASIN })
+      expect(stateOf(id).chapters).to.include({ result: 'kept', reason: 'already-correct', current: 'scanner' })
+      const files = (await getItem(id)).media.chapters.map((c) => ({ title: c.title, start: c.start, end: c.end }))
+      expect(stateOf(id).chapters.appliedHash).to.equal(chapterPlan.chaptersHash(files))
+      expect(await needsWork(id)).to.equal(undefined)
+      const updates = events('item_updated').length
+
+      // a later run sees its own checked chapters, keeps them and writes nothing
+      await manager.runItem(await getItem(id), await Database.libraryModel.findByPk(libraryId))
+      await runAll()
+      expect(stateOf(id).chapters).to.include({ result: 'kept', reason: 'already-correct', current: 'pipeline' })
+      expect(stateOf(id).chapters.appliedHash).to.equal(chapterPlan.chaptersHash(files))
+      expect(await needsWork(id)).to.equal(undefined)
+      expect(events('item_updated')).to.have.length(updates)
+    })
+
+    it('a dry run that would keep the file chapters records nothing: they still come from the files', async () => {
+      filesAreAudibles()
+      await setLibrarySettings({ mode: 'dryRun', autoEpub: false })
+      const id = await createItem({ asin: ASIN })
+      await addItems([id])
+      await runAll()
+      expect(stateOf(id).chapters).to.include({ result: 'kept', reason: 'already-correct', current: 'scanner', appliedHash: null })
+      expect((await needsWork(id)).issues).to.deep.equal(['chapters-from-files'])
+    })
+
+    it('file chapters the check would move are applied, never kept as already correct', async () => {
+      // negative: the same files, Audible's starts 1 s later than the file joints (and heard there)
+      bookFinder.chapters = audibleChapters({ starts: [0, 1001, 2001, 3001], titles: ['part0', 'part1', 'part2', 'part3'] })
+      pauses = [1001, 2001, 3001].map((t) => [t - 2, t + 0.5])
+      speech.headingFor = (start) => `part${Math.round(start / FILE_SEC)}`
+      const id = await createItem({ asin: ASIN })
+      await setLibrarySettings({ autoEpub: false })
+      await addItems([id])
+      await runAll()
+      expect(stateOf(id).chapters.reason).to.not.equal('already-correct')
+    })
+
     it('a second run over file chapters the pipeline checked checks them again instead of finding no chapter source', async () => {
       bookFinder.chapters = audibleChapters({ runtimeMs: (T + 120) * 1000 })
       pauses = [1000, 2000, 3000].map((t) => [t - 2, t + 0.5])

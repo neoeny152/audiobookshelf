@@ -96,6 +96,22 @@ describe('itemHealth', () => {
     expect(result.chapters.audible).to.deep.equal({ count: 5, runtimeSec: 2087.854, edition: 'mismatch', diffSec: 87.854, groups: 4 })
   })
 
+  it('file chapters that are an aligned Audible list, checked and kept: healthy', () => {
+    // We'll Prescribe You a Cat: 7 embedded chapters, Audible's list 3 ms off, kept as already correct
+    const source = { kind: 'aligned', asin: ASIN, variant: 'raw', diffSec: 0.003, runtimeSec: 2 * FILE_SEC + 0.003, chapters: 2 }
+    const kept = { result: 'kept', reason: 'already-correct', current: 'scanner', source }
+    const result = health({ chapters: scannerChapters, state: { chapters: { ...kept, appliedHash: chapterPlan.chaptersHash(scannerChapters) } } })
+    expect(result.issues).to.deep.equal([])
+    expect(result.chapters.kind).to.equal('pipeline')
+    // a state from before kept chapters were recorded (no appliedHash): still the files' until the next run
+    expect(health({ chapters: scannerChapters, state: { chapters: { ...kept, appliedHash: null } } }).issues).to.deep.equal(['chapters-from-files', 'chapters-unverified'])
+    // edited by a person after the check: no longer the pipeline's
+    const edited = scannerChapters.map((c, i) => (i === 1 ? { ...c, title: 'Part Two' } : c))
+    const after = health({ chapters: edited, state: { chapters: { ...kept, appliedHash: chapterPlan.chaptersHash(scannerChapters) } } })
+    expect(after.chapters.kind).to.equal('user')
+    expect(after.issues).to.deep.equal(['chapters-unverified'])
+  })
+
   it('another Audible edition, file chapters not checked yet: they come from the files, the count is not compared', () => {
     const source = { kind: 'scanner', fallbackFrom: 'mismatch', asin: ASIN, diffSec: 62.04, runtimeSec: 2062.04, chapters: 3, groups: 3 }
     const result = health({ chapters: scannerChapters, state: { chapters: { result: 'needs-review', source } } })
