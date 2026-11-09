@@ -398,6 +398,8 @@ function createLocator({ titles, bookTitle = '', skipReasons = new Set(), leadSe
         const p = checked[k]
         if (signal?.aborted) break
         const title = assessor.head(p.index)
+        // the list's closing run, where the book's closing words make a start back matter (speech.atListEnd)
+        const atEnd = speech.atListEnd(titles, p.index)
         const search = title === null ? null : searchKey(title)
         // anchors are kept on the caller's reference times: a reference list's offsets against the audio are steadier
         // there than on the re-anchored ones, whose rate past the last part file is only an estimate
@@ -442,11 +444,13 @@ function createLocator({ titles, bookTitle = '', skipReasons = new Set(), leadSe
             // composite heading, or another chapter's): the start is a chapter start, wider windows find nothing better
             // (they cost a 2 and a 6 minute transcription per chapter)
             const atStart = hit ? null : clipsAround(words, p.proposedStart)
-            const plainAtStart = atStart ? assessor.assess(p.index, atStart.before, atStart.after) : null
+            const plainAtStart = atStart ? assessor.assess(p.index, atStart.before, atStart.after, { atEnd }) : null
             // another chapter's heading settles it only when the one before was off by the same number (the titles are
             // shifted, see chapterPlan.retitleFromSpeech; a drifting list does not land on chapter starts like that)
             const shift = plainAtStart && !plainAtStart.late && !plainAtStart.early ? headingShift(title, plainAtStart.heard) : null
-            settled = !!plainAtStart && !plainAtStart.late && !plainAtStart.early && (plainAtStart.heading || (shift !== null && shift === lastShift))
+            // so do the book's closing words right at a start in the list's closing run ("The end.", the credits): the
+            // start is the back matter's, there is no heading to look for
+            settled = !!plainAtStart && !plainAtStart.late && !plainAtStart.early && (plainAtStart.heading || (atEnd && plainAtStart.expected === false) || (shift !== null && shift === lastShift))
             lastShift = shift
             // the heading read right before the start, then the gap the start sits in
             if (!hit && tail && !plainAtStart?.heading) hit = headingJustBefore(words, tail, p.proposedStart)
@@ -515,7 +519,7 @@ function createLocator({ titles, bookTitle = '', skipReasons = new Set(), leadSe
         }
         // the plain verdict, heard at the (possibly located) start; a found heading word always opens the after-clip
         const clips = clipsAround(words, hit ? Math.min(leadInAt !== null ? hit.start : start, hit.start - 2 * WORD_END_SLACK) : start)
-        const sp = assessor.assess(p.index, clips.before, clips.after)
+        const sp = assessor.assess(p.index, clips.before, clips.after, { atEnd })
         if (start !== p.proposedStart) sp.located = true
         // how long the lead-in before the heading runs (the speech was heard at the heading, not at the start)
         if (leadInAt !== null) sp.leadIn = Math.round((hit.start - p.proposedStart) * 10) / 10
@@ -547,7 +551,7 @@ function createLocator({ titles, bookTitle = '', skipReasons = new Set(), leadSe
           try {
             const near = await transcribe(at - BEFORE_SEC - 2, at + AFTER_SEC + 2)
             const clips = clipsAround(near, at)
-            verdict.speech = { ...assessor.assess(p.index, clips.before, clips.after), predicted: true }
+            verdict.speech = { ...assessor.assess(p.index, clips.before, clips.after, { atEnd: speech.atListEnd(titles, p.index) }), predicted: true }
             if (verdict.speech.late || verdict.speech.early) verdict.confidence = 'low'
             else delete verdict.confidence
           } catch (error) {

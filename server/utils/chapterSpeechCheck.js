@@ -29,9 +29,10 @@ const MAX_SPEECH_STARTS = 15
  * @param {AbortSignal|null} [params.signal]
  * @param {number} [params.timeoutMs]
  * @param {() => void} [params.check] - throws to stop between batches
+ * @param {boolean} [params.listComplete] - titles is the whole list (default), see chapterbotSpeech.atListEnd
  * @returns {Promise<{rechecked: number, confirmed: number, failed: boolean}>}
  */
-async function recheckHeadings({ chapters, speech, titles, files, client = chapterbotClient, signal = null, timeoutMs = 600000, check = () => {} }) {
+async function recheckHeadings({ chapters, speech, titles, files, client = chapterbotClient, signal = null, timeoutMs = 600000, check = () => {}, listComplete = true }) {
   const targets = chapterPlan.recheckTargets({ chapters })
   let rechecked = 0
   let confirmed = 0
@@ -57,7 +58,8 @@ async function recheckHeadings({ chapters, speech, titles, files, client = chapt
       // a file label is checked the way its first verdict was: as a pure label, or for the heading left in it
       const c = chapters.find((x) => x.index === t.index)
       const title = !c?.retitle && first.speech.listenedFor ? first.speech.listenedFor : titles[t.index]
-      const verdict = rest === null ? null : first.speech.label && !c?.retitle ? chapterbotSpeech.assessLabelSpeech(first.speech.before, rest) : chapterbotSpeech.assessSpeech(title, first.speech.before, rest)
+      const atEnd = listComplete && chapterbotSpeech.atListEnd(titles, t.index)
+      const verdict = rest === null ? null : first.speech.label && !c?.retitle ? chapterbotSpeech.assessLabelSpeech(first.speech.before, rest, { atEnd }) : chapterbotSpeech.assessSpeech(title, first.speech.before, rest, { atEnd })
       const kept = chapterPlan.acceptRecheck(first.speech, verdict, t.at)
       if (kept.heading === true || kept.heard) confirmed++
       speech[String(t.index)] = { ...first, speech: kept }
@@ -114,4 +116,24 @@ function validateSpeechChapters(value, T, { max, withSpeech = false }) {
   })
 }
 
-module.exports = { MAX_SPEECH_STARTS, recheckHeadings, validateSpeechChapters }
+/** At most this many titles in a speech check request's whole list */
+const MAX_LIST_TITLES = 10000
+
+/**
+ * The titles of the whole list a speech check batch belongs to (the request's optional `titles`, by index), with the
+ * batch's own titles over them, or null when the request has no usable list: then the list's closing run is not known
+ * (chapterbotSpeech.atListEnd) and the batch's titles alone are checked against.
+ *
+ * @param {*} value - req.body.titles
+ * @param {{index: number, title: string}[]} chapters - validated batch (validateSpeechChapters)
+ * @returns {string[]|null}
+ */
+function speechListTitles(value, chapters) {
+  if (!Array.isArray(value) || !value.length || value.length > MAX_LIST_TITLES) return null
+  if (chapters.some((c) => c.index >= value.length)) return null
+  const titles = value.map((t) => (typeof t === 'string' ? t.slice(0, 500) : ''))
+  for (const c of chapters) titles[c.index] = c.title
+  return titles
+}
+
+module.exports = { MAX_SPEECH_STARTS, recheckHeadings, validateSpeechChapters, speechListTitles }

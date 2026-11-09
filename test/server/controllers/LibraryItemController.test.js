@@ -483,6 +483,43 @@ describe('LibraryItemController', () => {
       }
     })
 
+    it("speech check: the book's closing words make a start back matter only when the request sends the whole list", async () => {
+      const server = http.createServer((req, res) => {
+        const chunks = []
+        req.on('data', (c) => chunks.push(c))
+        req.on('end', () => {
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+          // The Keyhole: "The end." read where the list's "Chapter 48" starts, then the end credits
+          const results = body.starts.map((start) => ({ start, before: 'Edward, Edward Rochester, all along.', after: 'The end.' }))
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ model: 'base.en', results }))
+        })
+      })
+      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+      chapterbotClient.configure({ CHAPTERBOT_URL: `http://127.0.0.1:${server.address().port}`, CHAPTERBOT_TOKEN: 'controller-test-token-123456', CHAPTERBOT_PATH_MAP: '/books=' })
+      try {
+        const libraryItem = await Database.libraryItemModel.getExpandedById(bookItemId)
+        const check = async (body) => {
+          const res = fakeResponse()
+          await LibraryItemController.speechCheckChapters.bind(apiRouter)({ user: user(), libraryItem, body, params: { id: libraryItem.id } }, res)
+          expect(res.statusCode).to.equal(200)
+          return res.json.firstCall.args[0].chapters.map((c) => [c.index, c.speech.expected])
+        }
+        const chapters = [{ index: 2, title: 'Chapter 48', start: 2500 }]
+        // the whole list: "Chapter 48" is followed only by the end credits
+        expect(await check({ chapters, titles: ['Opening Credits', 'Chapter 47', 'Chapter 48', 'End Credits'] })).to.deep.equal([[2, false]])
+        // another chapter follows: not the closing run
+        expect(await check({ chapters, titles: ['Opening Credits', 'Chapter 47', 'Chapter 48', 'Chapter 49'] })).to.deep.equal([[2, true]])
+        // a batch without the list (an older client): the closing run is not known
+        expect(await check({ chapters })).to.deep.equal([[2, true]])
+        // a list that does not cover the batch is not used
+        expect(await check({ chapters, titles: ['Opening Credits', 'Chapter 47'] })).to.deep.equal([[2, true]])
+      } finally {
+        chapterbotClient.configure({})
+        await new Promise((resolve) => server.close(resolve))
+      }
+    })
+
     it('speech checks snapped starts without a silence analysis, listens again where nothing was heard, and finds a title shift', async () => {
       const requests = []
       const server = http.createServer((req, res) => {

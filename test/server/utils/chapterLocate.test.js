@@ -339,6 +339,42 @@ describe('chapterLocate', () => {
       expect(verdicts.every((v) => !v.predicted)).to.equal(true)
     })
 
+    describe("the book's closing words at a start in the list's closing run (The Keyhole \"Chapter 48\" on \"The end.\")", () => {
+      // chapters 1 and 2 read their headings 100 s after their reference starts; at 3000 s the narrator says "The end."
+      const words = bookWords([
+        { n: 1, at: 1100 },
+        { n: 2, at: 2100 }
+      ])
+        .filter((w) => !(w[0] >= 2999 && w[0] < 3002))
+        .concat([
+          [3000, 3000.3, 'The'],
+          [3000.3, 3000.8, 'end.']
+        ])
+        .sort((a, b) => a[0] - b[0])
+      const list = () =>
+        proposals([
+          [1, 1000],
+          [2, 2000],
+          [3, 3000]
+        ])
+
+      it('settle the start: back matter, no wider search, no move to a prediction', async () => {
+        const client = fakeClient(words)
+        const { verdicts } = await createLocator({ titles: ['Opening', 'Chapter 1', 'Chapter 2', 'Chapter 3', 'End Credits'], client, cacheKey: 'li-end' }).verify({ proposals: list(), timeline, signal: null })
+        expect(verdicts[2]).to.include({ index: 3 }).and.not.have.any.keys('start', 'predicted')
+        expect(verdicts[2].speech).to.include({ heading: false, expected: false })
+        // chapter 1 widened to the 180 s rung, chapter 2 was in the first window around its prediction, chapter 3 too
+        expect(client.transcribe.callCount).to.equal(3 + 1 + 1)
+      })
+
+      it('elsewhere in the list the same start is still predicted from its neighbours', async () => {
+        const client = fakeClient(words)
+        const { verdicts } = await createLocator({ titles: ['Opening', 'Chapter 1', 'Chapter 2', 'Chapter 3', 'Chapter 4'], client, cacheKey: 'li-end2' }).verify({ proposals: list(), timeline, signal: null })
+        expect(verdicts[2]).to.include({ index: 3, predicted: true })
+        expect(verdicts[2].speech).to.include({ expected: true })
+      })
+    })
+
     it('falls back to the plain speech check on a sidecar without /v1/transcribe', async () => {
       const error = Object.assign(new Error('Chapterbot POST /v1/transcribe returned 404'), { code: 'http_error', status: 404 })
       const fallback = { verify: sinon.spy(async () => ({ verdicts: [{ index: 1, speech: { heading: true } }], warnings: [] })) }

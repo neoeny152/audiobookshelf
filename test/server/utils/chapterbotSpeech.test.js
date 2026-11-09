@@ -766,7 +766,9 @@ describe('chapterbotSpeech', () => {
         title: "Author's Notes",
         before: 'Narrated by John M. Day and Kate Clover',
         after: "Author's note. This is a dark psychological thriller",
-        expected: { heading: true }
+        // an author's note is front or back matter (not always read out), heard here all the same
+        expected: { heading: true },
+        headingExpected: false
       },
       {
         name: 'Piranesi: the rest of a split part has no heading read out',
@@ -854,10 +856,27 @@ describe('chapterbotSpeech', () => {
         'A Conversation with Julie Clark',
         'Bonus Material',
         'Q&A with the Author',
-        'Author Interview'
+        'Author Interview',
+        // notes and notices around the story (Hungerstone, Just for the Summer, Onyx Storm, The Amalfi Curse,
+        // Leviathan Falls)
+        "Author's Note",
+        "Authors' Notes",
+        'Author Note',
+        'A Note from the Author',
+        'Content Warning',
+        'Content Warnings',
+        'Trigger Warnings',
+        'Content Note',
+        'Disclaimer',
+        'PDF Enhancement Notice',
+        'Accompanying PDF',
+        'Outro',
+        '57. Outro'
       ]
       for (const title of unspoken) expect(isHeadingExpected(title), title).to.equal(false)
       const spoken = ['Claire', 'Eva', 'Prologue', 'Epilogue', 'Chapter 1', 'Part 2', 'The End of the Affair', 'Credit Where Due', 'Ending', 'Forward March', 'Contents Under Pressure', 'Interview', 'The Interview', '1984', '(cont. June 2, 2012, previous pages remaining UNSENT)', 'Continued', '', null]
+      // ordinary chapter names that share a word with them
+      spoken.push('The Author', 'A Note', 'Note to Self', 'Warning Signs', 'The Warning', 'Content', 'Outrage', 'Closing Time', 'Ending Skit', 'The Disclaimer Clause')
       for (const title of spoken) expect(isHeadingExpected(title), String(title)).to.equal(true)
       expect(assessSpeech('Opening Credits', '', 'This is Macmillan Audio.').expected).to.equal(false)
       expect(assessSpeech('Claire', '', 'Clare.').expected).to.equal(true)
@@ -867,6 +886,131 @@ describe('chapterbotSpeech', () => {
       const speech = assessSpeech('Chapter 1', 'x '.repeat(2000), 'y '.repeat(2000))
       expect(speech.before.length).to.equal(1000)
       expect(speech.after.length).to.equal(1000)
+    })
+  })
+
+  describe("the book's closing words in the list's closing run (atEnd)", () => {
+    const { closingWordsAtStart, storyEndedBefore, atListEnd } = chapterbotSpeech
+
+    // real verdicts from the lab sweep: the last list entries sit on the closing words, whatever the list calls them
+    const closing = [
+      {
+        name: 'The Girls in the Cabin: "Chapter 65" on the credits',
+        title: 'Chapter 65',
+        before: "I promise, Billy, no matter what. And I mean it. It's a promise I can keep.",
+        after: 'We hope you have enjoyed this brilliant audio production. Performance Copyright 2025.'
+      },
+      { name: 'The Keyhole: "Chapter 48" on "The end."', title: 'Chapter 48', before: 'Edward, Edward Rochester, all along.', after: 'The end.' },
+      { name: 'The Boyfriend: "68 Closing" on "The End."', title: '68 Closing', before: 'to my apartment to get ready for dinner. //', after: 'The End.' },
+      {
+        name: 'The Housemaid: "The Housemaid - 65" on "This has been <title>, written by..."',
+        title: 'The Housemaid - 65',
+        before: 'to be the first to know when another dark, twisty thriller from Freedom McFadden is out.',
+        after: 'This has been The House Made, written by freedom McFadden, narrated by Lauren Almond. Copyright...'
+      },
+      {
+        name: 'The Eye of the Bedlam Bride: "Ending Skit" after the story\'s "The End."',
+        title: 'Ending Skit',
+        before: 'The End.',
+        after: 'Boss! Boss! Princess Donut just sent out a newsletter to the official Princess Posse group!'
+      },
+      { name: "a narrator's thanks with the credits", title: 'Chapter 30', before: 'and she was gone.', after: "Thank you for listening to The Wind, narrated by Jane Doe. You've been listening to an audiobook." }
+    ]
+    for (const f of closing) {
+      it(`${f.name}: back matter at the list's end`, () => {
+        const speech = assessSpeech(f.title, f.before, f.after, { atEnd: true })
+        expect(speech).to.include({ expected: false, heading: false, late: false, early: false, heard: null })
+        expect(speech).to.have.keys(['before', 'after', 'heading', 'late', 'early', 'heard', 'expected'])
+      })
+      it(`${f.name}: still expected anywhere else in the list`, () => {
+        expect(assessSpeech(f.title, f.before, f.after).expected).to.equal(true)
+        expect(assessSpeech(f.title, f.before, f.after, { atEnd: false }).expected).to.equal(true)
+      })
+    }
+
+    it('no closing words, no back matter, even at the list end', () => {
+      // the last chapter's own words
+      expect(assessSpeech('Chapter 48', 'Edward, Edward Rochester, all along.', 'Six months later. The house was quiet.', { atEnd: true }).expected).to.equal(true)
+      // the last lines of a story are no credits without a credit in them
+      expect(assessSpeech('Chapter 30', 'and she was gone.', 'This has been the longest night of my life. I sat down by the fire.', { atEnd: true }).expected).to.equal(true)
+      expect(assessSpeech('Chapter 30', 'and she was gone.', 'We hope you enjoyed the party, he said. Then the lights went out.', { atEnd: true }).expected).to.equal(true)
+      // "The end" inside a sentence, or later in the clip, is the story
+      expect(assessSpeech('Chapter 30', 'and she was gone.', 'The end of the road was near. We walked on.', { atEnd: true }).expected).to.equal(true)
+      expect(assessSpeech('Chapter 30', 'and she was gone.', 'She turned around. The end.', { atEnd: true }).expected).to.equal(true)
+      // a chapter heading title right after "The end." needs the closing words at its own start: a bonus chapter after
+      // the story reads its heading
+      expect(assessSpeech('Chapter 48', 'The end.', 'Two years earlier. The house was quiet.', { atEnd: true }).expected).to.equal(true)
+      expect(assessSpeech('48 Bonus Scene', 'The end.', 'Bonus scene. The house was quiet.', { atEnd: true }).expected).to.equal(false)
+    })
+
+    it("a chapter's own outro is no closing credits: that chapter began before the start", () => {
+      const after = 'You have been listening to chapter twelve. This has been a Macmillan Audio production.'
+      expect(closingWordsAtStart(after)).to.equal(false)
+      expect(assessSpeech('Chapter 12', 'and that was the end.', after, { atEnd: true }).expected).to.equal(true)
+      expect(closingWordsAtStart('This has been part one of The Wind, narrated by Jane Doe.')).to.equal(false)
+    })
+
+    it('a heading heard at a start in the closing run is still reported', () => {
+      const speech = assessSpeech('Chapter 48', 'all along.', 'Chapter 48. The end.', { atEnd: true })
+      expect(speech).to.include({ heading: true, heard: 'Chapter 48', expected: true })
+    })
+
+    it('closingWordsAtStart: "The end." or the credits from the first sentence on', () => {
+      expect(closingWordsAtStart('The End.')).to.equal(true)
+      expect(closingWordsAtStart('The end!  Thank you.')).to.equal(true)
+      expect(closingWordsAtStart("I hope you've enjoyed this unabridged production of The Amalfi Curse by Sarah Penner.")).to.equal(true)
+      expect(closingWordsAtStart('This concludes the reading of The Perfect Divorce, written by Jeneva Rose.')).to.equal(true)
+      expect(closingWordsAtStart('')).to.equal(false)
+      expect(closingWordsAtStart('He said it was the end.')).to.equal(false)
+      expect(closingWordsAtStart('The rain fell. This has been a Macmillan Audio production.')).to.equal(false)
+    })
+
+    it("storyEndedBefore: the before clip's last sentence is \"The end.\"", () => {
+      expect(storyEndedBefore('The End.')).to.equal(true)
+      expect(storyEndedBefore('She smiled. The end.')).to.equal(true)
+      expect(storyEndedBefore('The end. And then she left.')).to.equal(false)
+      expect(storyEndedBefore('It was the end.')).to.equal(false)
+      expect(storyEndedBefore('')).to.equal(false)
+    })
+
+    it('atListEnd: every title after the start is front or back matter', () => {
+      const titles = ['Opening Credits', 'Chapter 47', 'Chapter 48', 'End Credits', 'Raising Readers']
+      expect(atListEnd(titles, 2)).to.equal(true)
+      expect(atListEnd(titles, 3)).to.equal(true)
+      expect(atListEnd(titles, 4)).to.equal(true)
+      expect(atListEnd(titles, 1)).to.equal(false)
+      expect(atListEnd(['Chapter 1', 'Epilogue', 'Credits'], 0)).to.equal(false)
+      expect(atListEnd(titles, 5)).to.equal(false)
+      expect(atListEnd(titles, -1)).to.equal(false)
+      expect(atListEnd(null, 0)).to.equal(false)
+    })
+
+    it('the verifier hears the closing words at the last starts of the list only', async () => {
+      const timeline = [{ index: 0, path: '/books/A/1.mp3', offset: 0, duration: 4000 }]
+      const results = {
+        1000: ['the house was quiet.', 'The end.'],
+        2000: ['all along.', 'The end.'],
+        3000: ['The end.', 'This has been The Wind, written by Jane Doe, narrated by John Roe.']
+      }
+      const client = {
+        mapFiles: () => [{ path: 'A/1.mp3', offset: 0, duration: 4000 }],
+        verify: async ({ starts }) => ({ results: starts.map((start) => ({ start, before: results[start][0], after: results[start][1] })) })
+      }
+      const titles = ['Chapter 1', 'Chapter 2', 'Chapter 3', 'End Credits']
+      const proposals = [0, 1000, 2000, 3000].map((s, index) => ({ index, originalStart: s, proposedStart: s, reason: 'inside-pause', confidence: 'high', pause: null }))
+      const { verdicts } = await createVerifier({ titles, client }).verify({ proposals, timeline })
+      expect(verdicts.map((v) => [v.index, v.speech.expected])).to.deep.equal([
+        [1, true],
+        [2, false],
+        [3, false]
+      ])
+      // titles of a batch only (listComplete false): the closing run is not known, so nothing is back matter by place
+      const batch = await createVerifier({ titles, client, listComplete: false }).verify({ proposals, timeline })
+      expect(batch.verdicts.map((v) => [v.index, v.speech.expected])).to.deep.equal([
+        [1, true],
+        [2, true],
+        [3, false]
+      ])
     })
   })
 

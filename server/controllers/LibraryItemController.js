@@ -1001,7 +1001,8 @@ class LibraryItemController {
    */
   /**
    * POST: /api/items/:id/chapters/speech (fork, feature chapterSpeechCheck)
-   * { chapters: [{ index, title, start, pause? }] } (at most chapterSpeechCheck.MAX_SPEECH_STARTS)
+   * { chapters: [{ index, title, start, pause? }], titles?: [string] } (at most chapterSpeechCheck.MAX_SPEECH_STARTS
+   * chapters; titles: the whole list's, by index, so a start in the list's closing run is known)
    * -> { chapters: [{ index, speech, confidence? }], unchecked: [index], warnings }
    *
    * The speech check of starts that are already snapped: no silence analysis again (POST .../chapters/snap with
@@ -1029,12 +1030,16 @@ class LibraryItemController {
     res.on('close', () => {
       if (!res.writableEnded) ac.abort()
     })
-    const titles = []
-    for (const c of chapters) titles[c.index] = c.title
+    // the whole list's titles when the request sends them: the list's closing run (chapterbotSpeech.atListEnd) is
+    // known only then
+    const listTitles = chapterSpeechCheck.speechListTitles(req.body?.titles, chapters)
+    const listComplete = !!listTitles
+    const titles = listTitles || []
+    if (!listComplete) for (const c of chapters) titles[c.index] = c.title
     const warnings = []
     const speech = {}
     try {
-      const verifier = chapterbotSpeech.createVerifier({ titles, bookTitle: media.title || '', maxStarts: chapterSpeechCheck.MAX_SPEECH_STARTS, batchSize: chapterSpeechCheck.MAX_SPEECH_STARTS })
+      const verifier = chapterbotSpeech.createVerifier({ titles, bookTitle: media.title || '', maxStarts: chapterSpeechCheck.MAX_SPEECH_STARTS, batchSize: chapterSpeechCheck.MAX_SPEECH_STARTS, listComplete })
       const proposals = chapters.filter((c) => c.index > 0 && c.start >= 1).map((c) => Object.freeze({ index: c.index, proposedStart: c.start, reason: 'speech' }))
       const outcome = await verifier.verify({ proposals, timeline, signal: ac.signal })
       if (ac.signal.aborted) return
@@ -1044,7 +1049,7 @@ class LibraryItemController {
       const files = chapterbotClient.mapFiles(timeline)
       const rechecks = chapters.filter((c) => speech[String(c.index)]).map((c) => ({ index: c.index, proposedStart: c.start, pause: c.pause, speech: speech[String(c.index)].speech }))
       if (rechecks.length && files.length) {
-        await chapterSpeechCheck.recheckHeadings({ chapters: rechecks, speech, titles, files, signal: ac.signal, timeoutMs: 25000 })
+        await chapterSpeechCheck.recheckHeadings({ chapters: rechecks, speech, titles, files, signal: ac.signal, timeoutMs: 25000, listComplete })
       }
       if (ac.signal.aborted) return
       const checked = chapters.filter((c) => speech[String(c.index)]).map((c) => ({ index: c.index, speech: speech[String(c.index)].speech, ...(speech[String(c.index)].confidence ? { confidence: speech[String(c.index)].confidence } : {}) }))

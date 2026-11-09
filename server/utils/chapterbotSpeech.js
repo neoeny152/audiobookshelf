@@ -705,7 +705,21 @@ const UNSPOKEN_TITLE_STARTS = Object.freeze(
     'preview',
     'a preview',
     'sneak peek',
-    'about the publisher'
+    'about the publisher',
+    // notes and notices around the story, read without a heading ("Dear listener, while my books are all rom-coms...",
+    // "A note before we begin. For recipes... download the accompanying PDF", "I wrote Hungerstone in a great deal of
+    // anger..."), and the closing track of a production ("Outro")
+    'authors note',
+    'author note',
+    'a note from the author',
+    'note from the author',
+    'content warning',
+    'trigger warning',
+    'content note',
+    'disclaimer',
+    'pdf',
+    'accompanying pdf',
+    'outro'
   ].map((t) => t.split(' '))
 )
 
@@ -835,6 +849,61 @@ function creditsAtStart(before, after) {
   return !(kind === 'notice' ? NOTICE_ANY_RE : CREDITS_BEFORE_RE).test(tail)
 }
 
+/**
+ * The closing words of a book, read where its last list entries start: the story's "The end." on its own, or the
+ * credits ("This has been The Housemaid, written by Freida McFadden, narrated by...", "We hope you have enjoyed this
+ * brilliant audio production", "You've been listening to..."). An opener only counts with a credit in the first
+ * CLOSING_LEAD_WORDS words, so the last lines of a story ("This has been the longest night of my life") are not credits.
+ */
+const THE_END_RE = /^the end[.!]*$/
+const CLOSING_OPENER_RE = /^(?:this has been|this concludes|(?:we|i) hope you(?:'ve| have)? enjoyed|you(?:'ve| have) been listening to|thank(?:s| you)(?: so much)? for listening)\b/
+const CLOSING_CREDIT_RE = /\b(?:(?:written|read|narrated|performed|produced) by|production|audiobook|audio book|unabridged|copyright)\b/
+const CLOSING_LEAD_WORDS = 25
+/** Closing words that name a chapter or part are that chapter's outro, not the book's */
+const CLOSING_CHAPTER_RE = /\b(?:chapter|part)\b/
+
+/**
+ * Whether the clip after a start opens with the book's closing words: "The end." as its first sentence, or the
+ * credits from the first sentence on (see CLOSING_OPENER_RE).
+ *
+ * @param {string} after - transcript of the clip after a start
+ * @returns {boolean}
+ */
+function bookClosingAtStart(after) {
+  const ss = creditSentences(after)
+  if (!ss.length) return false
+  if (THE_END_RE.test(ss[0])) return true
+  // "You have been listening to chapter twelve": the outro of a chapter, so the chapter began before this start
+  if (CLOSING_CHAPTER_RE.test(ss[0])) return false
+  return CLOSING_OPENER_RE.test(ss[0]) && CLOSING_CREDIT_RE.test(words(ss.join(' ')).slice(0, CLOSING_LEAD_WORDS).join(' '))
+}
+
+/**
+ * Whether the clip before a start ends with the story's "The end." on its own: what starts there comes after the story.
+ *
+ * @param {string} before - transcript of the clip before a start
+ * @returns {boolean}
+ */
+function storyEndedBefore(before) {
+  const ss = creditSentences(before)
+  return ss.length > 0 && THE_END_RE.test(ss[ss.length - 1])
+}
+
+/**
+ * Whether the start of list entry `index` is in the list's closing run: every title after it is front or back matter
+ * (isHeadingExpected), or there is none. The closing words of a book (bookClosingAtStart) say a start there is the
+ * back matter's, whatever the list calls it ("Chapter 48" on "The end.", "Chapter 65" on the credits).
+ *
+ * @param {string[]} titles - chapter titles, by index
+ * @param {number} index
+ * @returns {boolean}
+ */
+function atListEnd(titles, index) {
+  if (!Array.isArray(titles) || !Number.isInteger(index) || index < 0 || index >= titles.length) return false
+  for (let k = index + 1; k < titles.length; k++) if (isHeadingExpected(titles[k])) return false
+  return true
+}
+
 /** A part name before the chapter heading of a composite title ("The Joust - Chapter 5: My Queen") */
 const COMPOSITE_RE = /^\s*(.*?\S)\s*(?:[-–—:,;]\s*)+(chapter\s+\S+.*)$/i
 /** The part name is heard when it starts within this many words of the clip */
@@ -949,12 +1018,17 @@ function titleNumbersHeard(hay, at, titleTok, from) {
 /**
  * The verify-report rules for one chapter start.
  *
+ * A start in the list's closing run (opts.atEnd, see atListEnd) is back matter when the book's closing words open its
+ * clip ("The end.", the credits: bookClosingAtStart), whatever its title, or, for a title that is no chapter heading
+ * or number, when the story's "The end." closes the clip before it ("Ending Skit" after "The end.").
+ *
  * @param {string} title
  * @param {string} before - transcript of the clip before the start
  * @param {string} after - transcript of the clip after the start
+ * @param {{atEnd?: boolean}} [opts]
  * @returns {{before: string, after: string, heading: boolean, late: boolean, early: boolean, heard: string|null, expected: boolean}}
  */
-function assessSpeech(title, before, after) {
+function assessSpeech(title, before, after, { atEnd = false } = {}) {
   before = String(before || '')
   after = String(after || '')
   const bw = words(before)
@@ -1016,7 +1090,12 @@ function assessSpeech(title, before, after) {
   // neighbouring chapter ("End of chapter three. ... Chapter four.")
   // a section that sounds like the credits or a publisher's closing words is back matter whatever its title, unless the
   // title is a chapter heading ("This has been a Hachette Audio production", "visit joinraisingreaders.com")
-  const expected = isHeadingExpected(title) && !(CREDITS_SPEECH_RE.test(`${after} `) && !isHeadingTitle && !/^\s*\d/.test(String(title || '')))
+  const headingOrNumber = isHeadingTitle || /^\s*\d/.test(String(title || ''))
+  // in the list's closing run, the book's closing words at the start (or, for a section without a chapter heading or
+  // number, the story's "The end." right before it) make it back matter: "Chapter 65" on "We hope you have enjoyed this
+  // audio production", "Chapter 48" / "68 Closing" on "The end.", "Ending Skit" after "The end."
+  const closing = atEnd && (bookClosingAtStart(after) || (!isHeadingTitle && storyEndedBefore(before)))
+  const expected = isHeadingExpected(title) && !(CREDITS_SPEECH_RE.test(`${after} `) && !headingOrNumber) && !closing
   // a number alone at a front or back matter start is more likely "To my..." heard as "2." than a chapter number
   const heard = late || early ? null : heardHeading(after, { bare: expected })
   // front or back matter whose closing credits begin right at the start (creditsAtStart): what a heard heading is for
@@ -1164,16 +1243,18 @@ function cutWords(s, n) {
 /**
  * The speech check of a pure file label (fileLabels): the label names no heading, so any heading heard right at the
  * start confirms it (heading: true, with `heard` the heading to take as the title), and a section that sounds like the
- * credits is back matter (expected: false). `label: true` marks the verdict.
+ * credits is back matter (expected: false), and so is one in the list's closing run (opts.atEnd, see atListEnd) that
+ * opens with the book's closing words (bookClosingAtStart). `label: true` marks the verdict.
  *
  * @param {string} before
  * @param {string} after
+ * @param {{atEnd?: boolean}} [opts]
  * @returns {{before: string, after: string, heading: boolean, late: boolean, early: boolean, heard: string|null, expected: boolean, label: true}}
  */
-function assessLabelSpeech(before, after) {
+function assessLabelSpeech(before, after, { atEnd = false } = {}) {
   before = String(before || '')
   after = String(after || '')
-  const credits = CREDITS_SPEECH_RE.test(`${after} `)
+  const credits = CREDITS_SPEECH_RE.test(`${after} `) || (atEnd && bookClosingAtStart(after))
   const heard = credits ? null : heardHeading(after)
   return { before: before.slice(0, MAX_TEXT), after: after.slice(0, MAX_TEXT), heading: !!heard, late: false, early: false, heard, expected: !credits, label: true }
 }
@@ -1185,7 +1266,7 @@ function assessLabelSpeech(before, after) {
  *
  * @param {(string|undefined)[]} titles - by chapter index
  * @param {{bookTitle?: string}} [opts]
- * @returns {{head: (index: number) => string|null, assess: (index: number, before: string, after: string) => Object}}
+ * @returns {{head: (index: number) => string|null, assess: (index: number, before: string, after: string, opts?: {atEnd?: boolean}) => Object}}
  *   head: the title listened for, null for a pure label
  */
 function speechAssessor(titles, { bookTitle = '' } = {}) {
@@ -1196,11 +1277,11 @@ function speechAssessor(titles, { bookTitle = '' } = {}) {
   }
   return {
     head,
-    assess(index, before, after) {
-      if (!labels) return assessSpeech(titles?.[index], before, after)
+    assess(index, before, after, opts = {}) {
+      if (!labels) return assessSpeech(titles?.[index], before, after, opts)
       const h = head(index)
-      if (h === null) return assessLabelSpeech(before, after)
-      const verdict = assessSpeech(h, before, after)
+      if (h === null) return assessLabelSpeech(before, after, opts)
+      const verdict = assessSpeech(h, before, after, opts)
       return h === titles[index] ? verdict : { ...verdict, listenedFor: h }
     }
   }
@@ -1255,9 +1336,11 @@ function textAfterAnchor(context, before) {
  *   sizes as from the HTTP route.
  * @param {number} [params.batchSize] - starts per sidecar request (BATCH_SIZE); the pipeline sends a whole chunk, so a
  *   sidecar with WORKERS > 1 transcribes more clips at once
+ * @param {boolean} [params.listComplete] - titles is the whole list (default), so the list's closing run is known
+ *   (atListEnd); false for a batch of some chapters only
  * @returns {{verify: Function}}
  */
-function createVerifier({ titles, bookTitle = '', skipReasons = new Set(), client = chapterbotClient, now = Date.now, deadlineMs = VERIFY_DEADLINE_MS, maxStarts = MAX_VERIFY_STARTS, batchSize = BATCH_SIZE }) {
+function createVerifier({ titles, bookTitle = '', skipReasons = new Set(), client = chapterbotClient, now = Date.now, deadlineMs = VERIFY_DEADLINE_MS, maxStarts = MAX_VERIFY_STARTS, batchSize = BATCH_SIZE, listComplete = true }) {
   // file labels ("The Housemaid - 03") are checked for the heading left in them, see fileLabels
   const assessor = speechAssessor(titles, { bookTitle })
   // the budget covers the snap that runs before verify(), so it starts now
@@ -1316,7 +1399,7 @@ function createVerifier({ titles, bookTitle = '', skipReasons = new Set(), clien
           // the sidecar echoes each start; match within a millisecond
           const r = results.find((x) => Math.abs(x.start - p.proposedStart) < 0.001)
           if (!r) continue
-          const speech = assessor.assess(p.index, r.before, r.after)
+          const speech = assessor.assess(p.index, r.before, r.after, { atEnd: listComplete && atListEnd(titles, p.index) })
           verdicts.push({ index: p.index, speech, ...(speech.late || speech.early ? { confidence: 'low' } : {}) })
         }
         b += size
@@ -1334,6 +1417,9 @@ module.exports = {
   tokens,
   tokenMatch,
   isHeadingExpected,
+  bookClosingAtStart,
+  storyEndedBefore,
+  atListEnd,
   heardHeading,
   closingWordsAtStart,
   creditsAtStart,
