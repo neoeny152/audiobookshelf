@@ -338,7 +338,7 @@ function headingWords(text) {
   while ((m = re.exec(s))) found.push({ raw: m[0], start: m.index, end: m.index + m[0].length })
   return found.map((f, k) => {
     const sep = s.slice(f.end, k + 1 < found.length ? found[k + 1].start : s.length)
-    return { w: f.raw.toLowerCase(), stop: k + 1 === found.length || /[.,;:!?…—–]/.test(sep), cap: /^[A-Z]/.test(f.raw) }
+    return { w: f.raw.toLowerCase(), stop: k + 1 === found.length || /[.,;:!?…—–]/.test(sep), cap: /^[A-Z]/.test(f.raw), raw: f.raw, sep }
   })
 }
 
@@ -358,15 +358,27 @@ function isNumberWord(w) {
  * @returns {number|null}
  */
 function spokenNumberAt(arr, i) {
+  const span = spokenNumberSpan(arr, i)
+  return span ? span.n : null
+}
+
+/**
+ * spokenNumberAt with where the number ends: {n, end}, end being the index of the first word after it.
+ *
+ * @param {{w: string, stop: boolean, cap: boolean}[]} arr - from headingWords
+ * @param {number} i
+ * @returns {{n: number, end: number}|null}
+ */
+function spokenNumberSpan(arr, i) {
   if (!arr[i]) return null
   const w = arr[i].w
-  if (/^\d{1,4}$/.test(w)) return Number(w) || null
+  if (/^\d{1,4}$/.test(w)) return Number(w) ? { n: Number(w), end: i + 1 } : null
   if (ROMAN_RE.test(w)) {
-    if (w.length > 1) return romanToInt(w)
+    if (w.length > 1) return { n: romanToInt(w), end: i + 1 }
     // a lone "i" is usually the pronoun: a numeral only at a clause boundary or before a new capitalised word
     const next = arr[i + 1]
     const boundary = arr[i].stop || (next.cap && next.w !== 'i')
-    return boundary ? romanToInt(w) : null
+    return boundary ? { n: romanToInt(w), end: i + 1 } : null
   }
   if (!(w in NUMBER_WORDS)) return null
 
@@ -392,7 +404,7 @@ function spokenNumberAt(arr, i) {
   }
   // the last word read ends the number unless more number words run on from it
   if (!arr[k - 1].stop && isNumberWord(at(k))) return null
-  return n
+  return { n, end: k }
 }
 
 /** Words a spoken number can be made of ("one hundred and two") */
@@ -441,15 +453,16 @@ const HEARD_CLOSING = new Set(['of', 'end'])
  * the previous chapter's closing line ("End of chapter two. Chapter three." -> "Chapter 3").
  *
  * @param {string} after - transcript of the clip after the start
- * @param {{bare?: boolean}} [opts] - bare: false ignores a number read out alone
+ * @param {{bare?: boolean, lead?: number}} [opts] - bare: false ignores a number read out alone; lead: the heading word
+ *   has to be one of this many first words (1: the clip opens with the heading)
  * @returns {string|null}
  */
-function heardHeading(after, { bare = true } = {}) {
+function heardHeading(after, { bare = true, lead = HEARD_MAX_LEAD_WORDS } = {}) {
   const arr = headingWords(after)
   // a sentence of its own: "One." / "84:" / the whole clip; "Seven, she said" is speech
   const bareHeard = bare && /^[\s"“]*[A-Za-z0-9][A-Za-z0-9 \-–']*?(?:[.:!?]|\s*$)/.test(String(after || '')) ? bareNumberHeading(arr) : null
   if (bareHeard) return bareHeard
-  const limit = Math.min(arr.length, HEARD_MAX_LEAD_WORDS)
+  const limit = Math.min(arr.length, lead)
   for (let i = 0; i < limit; i++) {
     const w = arr[i].w
     if (i > 0 && HEARD_CLOSING.has(arr[i - 1].w)) continue
@@ -457,6 +470,8 @@ function heardHeading(after, { bare = true } = {}) {
     if (w in HEARD_NUMBERED) {
       const n = spokenNumberAt(arr, i + 1)
       if (n) return `${HEARD_NUMBERED[w]} ${n}`
+      // "Part Zero" / "Chapter 0. 7 August 1944." (a book whose numbering starts at zero)
+      if (arr[i + 1] && /^(0|zero)$/.test(arr[i + 1].w) && (arr[i + 1].stop || !isNumberWord(arr[i + 2]?.w || ''))) return `${HEARD_NUMBERED[w]} 0`
     }
   }
   return null
@@ -1161,6 +1176,60 @@ function titleNumbersHeard(hay, at, titleTok, from) {
   return true
 }
 
+/** A part name read between a part heading and the chapter heading has at most this many words ("Part 3. Heart Sick.") */
+const PART_NAME_MAX_WORDS = 6
+
+/**
+ * A part heading the after-clip opens with ("Part 2." / "Part Three"), with where its words end: the book's part and
+ * its first chapter share one start, and the narrator reads both ("Part 2. 46. Wendy."). Null when the clip does not
+ * open with "Part" and a number.
+ *
+ * @param {{w: string, stop: boolean, cap: boolean}[]} arr - from headingWords
+ * @returns {{part: string, end: number}|null}
+ */
+function leadingPartHeading(arr) {
+  if (!arr.length || arr[0].w !== 'part' || arr[0].stop) return null
+  const span = spokenNumberSpan(arr, 1)
+  return span ? { part: `Part ${span.n}`, end: span.end } : null
+}
+
+/**
+ * The chapter heading read after a part heading that opens the clip (leadingPartHeading): "Part 1. 1. Millie." for
+ * "Chapter 1", "Part 2. Hazel. 24. I was warned" for "Chapter 24", "Part 3 Heart Sick 16 Inege" for "16. Inej". The
+ * rest of the clip after the part heading is assessed as a clip of its own (assessSpeech), so every way a chapter
+ * heading is heard counts there. A part name read in between (up to PART_NAME_MAX_WORDS words, no number in it) is
+ * skipped only when the chapter's own number follows it at a clause of its own or before a new capitalised word
+ * (a name or the first sentence): "Part 3. Three days later" is no "Chapter 3" behind a part name.
+ *
+ * @param {string} title
+ * @param {string} before
+ * @param {{w: string, stop: boolean, cap: boolean, raw: string, sep: string}[]} arr - headingWords of the after-clip
+ * @param {number} from - first word after the part heading
+ * @returns {{heard: string|null}|null} the chapter heading heard after it (heardHeading of the rest), null when the
+ *   chapter's heading does not follow the part heading
+ */
+function headingAfterPart(title, before, arr, from) {
+  const titleTok = titleTokens(title)
+  const listNumber = String(title || '').match(/^\s*0*(\d+)(?:\.\s*|:\s+)\S/)
+  const number = listNumber ? listNumber[1] : NUMBERED_HEADING_RE.test(titleTok[0] || '') && /^\d+$/.test(titleTok[1] || '') ? titleTok[1] : null
+  for (let p = from; p < arr.length && p <= from + PART_NAME_MAX_WORDS; p++) {
+    // a number or a heading word in the words skipped is another heading, not a part name ("Li" is a name, "IV" a
+    // numeral; "Part 2. Chapter 9 Live" is "Chapter 9" read out, never "9" behind a part name "Chapter")
+    const skipped = arr[p - 1]
+    if (p > from && (/\d/.test(skipped.w) || isNumberWord(skipped.w) || HEADING_WORD_RE.test(skipped.w) || (skipped.w.length > 1 && ROMAN_RE.test(skipped.w) && skipped.raw === skipped.raw.toUpperCase()))) return null
+    const rest = arr.slice(p)
+    if (p > from) {
+      const first = tokens(rest[0].w)[0]
+      const ownNumber = !!number && first === number && (rest[0].stop || !!rest[1]?.cap)
+      if (!ownNumber && first !== 'chapter') continue
+    }
+    const text = rest.map((x) => x.raw + x.sep).join('')
+    const v = assess(title, before, text, { withPart: false }).verdict
+    if (v.heading && !v.early) return { heard: v.heard }
+  }
+  return null
+}
+
 /** The number words of 1 to 99 run together ("ten", "twentytwo"), for a number Whisper writes onto the word before it */
 const SPELLED_NUMBERS = (() => {
   const out = new Map()
@@ -1318,7 +1387,7 @@ function unglueNumbers(text) {
  * @param {{atEnd?: boolean, prevTitle?: string|null}} [opts] - prevTitle: the previous chapter's title (headingOpensClip)
  * @returns {{verdict: {before: string, after: string, heading: boolean, late: boolean, early: boolean, heard: string|null, expected: boolean}, opens: boolean}}
  */
-function assess(title, before, after, { atEnd = false, prevTitle = null } = {}) {
+function assess(title, before, after, { atEnd = false, prevTitle = null, withPart = true } = {}) {
   before = String(before || '')
   after = String(after || '')
   const bw = words(before)
@@ -1382,7 +1451,7 @@ function assess(title, before, after, { atEnd = false, prevTitle = null } = {}) 
   const prefixHeard = aw.length <= 25 && titlePrefixHeard(hay, allTitleTok)
   // a one word title heard as its letters: "Emmie" transcribed "ME" (em-ee)
   const lettersAt = allTitleTok.length === 1 ? spelledAsLettersAt(after, allTitleTok[0]) : -1
-  const heading = (atStart(keyAt) || atStart(keyAtAll) || atStart(mostlyAt) || atStart(unnumberedAt) || atStart(lettersAt) || prefixHeard || (droppedAt >= 0 && droppedAt <= DROPPED_HEADING_LEAD) || numberFirst || compositeHeard(title, afterTok)) && !early && !otherNumberFirst
+  let heading = (atStart(keyAt) || atStart(keyAtAll) || atStart(mostlyAt) || atStart(unnumberedAt) || atStart(lettersAt) || prefixHeard || (droppedAt >= 0 && droppedAt <= DROPPED_HEADING_LEAD) || numberFirst || compositeHeard(title, afterTok)) && !early && !otherNumberFirst
 
   // a start flagged LATE or EARLY is not where the speech check listened for, so what it heard there may be the
   // neighbouring chapter ("End of chapter three. ... Chapter four.")
@@ -1395,7 +1464,17 @@ function assess(title, before, after, { atEnd = false, prevTitle = null } = {}) 
   const closing = atEnd && (bookClosingAtStart(after) || (!isHeadingTitle && storyEndedBefore(before)))
   const expected = isHeadingExpected(title) && !(CREDITS_SPEECH_RE.test(`${after} `) && !headingOrNumber) && !closing
   // a number alone at a front or back matter start is more likely "To my..." heard as "2." than a chapter number
-  const heard = late || early ? null : heardHeading(after, { bare: expected })
+  let heard = late || early ? null : heardHeading(after, { bare: expected })
+
+  // a part heading the start opens with, when the chapter is not the part itself: the part and its first chapter share
+  // this start ("Part 1. 1. Millie." at "Chapter 1"); the chapter's heading may follow it, and what is heard is then the
+  // chapter's heading (chapterPlan.findPartStarts reads the part heading from the clip)
+  const lead = withPart && !late && !early && !(isHeadingTitle && tt[0] === 'part') ? leadingPartHeading(headingWords(after)) : null
+  const behind = lead ? headingAfterPart(title, before, headingWords(after), lead.end) : null
+  if (behind) {
+    heading = true
+    heard = behind.heard || heard
+  }
   // front or back matter whose closing credits begin right at the start (creditsAtStart): what a heard heading is for
   // a chapter. Only set when true, so clients and stored verdicts that predate it read the same.
   const credits = !expected && !late && !early && !heard && creditsAtStart(before, after)
@@ -1461,7 +1540,7 @@ function assess(title, before, after, { atEnd = false, prevTitle = null } = {}) 
  * @returns {{before: string, after: string, heading: boolean, late: boolean, early: boolean, heard: string|null, expected: boolean}}
  */
 function assessSpeech(title, before, after, { atEnd = false } = {}) {
-  return assess(title, before, after, { atEnd }).verdict
+  return assess(String(title ?? ''), before, after, { atEnd }).verdict
 }
 
 /**
@@ -1791,6 +1870,7 @@ function createVerifier({ titles, bookTitle = '', skipReasons = new Set(), clien
 }
 
 module.exports = {
+  AFTER_SEC,
   BATCH_SIZE,
   MAX_VERIFY_STARTS,
   VERIFY_DEADLINE_MS,
@@ -1803,6 +1883,8 @@ module.exports = {
   heardHeading,
   closingWordsAtStart,
   creditsAtStart,
+  leadingPartHeading,
+  headingWords,
   assessSpeech,
   headingOpensClip,
   fileLabels,

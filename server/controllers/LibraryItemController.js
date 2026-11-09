@@ -1068,7 +1068,9 @@ class LibraryItemController {
    * rows: [{index, from, to, confident, why}], unspoken: { confirmed: [index], spokenTitles: [{index, title}] } },
    * offset null when the speech shows no title shift (chapterPlan.retitleFromSpeech). `unspoken`: the starts confirmed by
    * the chapter gap in a book whose narrator does not read the headings, and the headings read in their place
-   * (unspokenHeadings.findUnspokenHeadings; needs pause, confidence and delta from the snap).
+   * (unspokenHeadings.findUnspokenHeadings; needs pause, confidence and delta from the snap). `partStarts` (only when there are
+   * any): [{index, why}], the starts where a part of the book and a chapter share one start (chapterPlan.findPartStarts),
+   * confirmed too.
    */
   async retitleChapters(req, res) {
     if (!req.user.canUpdate) return res.sendStatus(403)
@@ -1092,7 +1094,14 @@ class LibraryItemController {
       chapters.map((c) => ({ index: c.index, title: c.title, speech: c.speech, pause: c.pause, confidence: c.confidence ?? undefined, delta: c.delta ?? 0 })),
       { headingConfirmed: (c) => fromSpeech.has(c.index) }
     )
-    res.json({ ...(result || { offset: null, rows: [] }), unspoken: { confirmed: [...unspoken.confirmed].sort((a, b) => a - b), spokenTitles: unspoken.spokenTitles } })
+    // a part and a chapter that share one start (chapterPlan.findPartStarts), with the titles from the speech applied
+    const retitled = new Map((result?.rows || []).filter((r) => r.confident).map((r) => [r.index, r.to]))
+    const partStarts = chapterPlan.findPartStarts(chapters.map((c) => ({ index: c.index, title: retitled.get(c.index) ?? c.title, start: c.start, speech: c.speech })))
+    res.json({
+      ...(result || { offset: null, rows: [] }),
+      unspoken: { confirmed: [...unspoken.confirmed].sort((a, b) => a - b), spokenTitles: unspoken.spokenTitles },
+      ...(partStarts.size ? { partStarts: [...partStarts].map(([index, why]) => ({ index, why })).sort((a, b) => a.index - b.index) } : {})
+    })
   }
 
   async snapMediaChapters(req, res) {

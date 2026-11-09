@@ -591,6 +591,17 @@ describe('LibraryItemController', () => {
         await LibraryItemController.retitleChapters.bind(apiRouter)({ user: user(), libraryItem, body: { chapters: quiet.map(({ confidence, ...c }) => c) }, params: { id: libraryItem.id } }, old)
         expect(old.json.firstCall.args[0].unspoken.confirmed).to.deep.equal([])
 
+        // a part and a chapter that share one start (Queen of Shadows): the part start is confirmed by the chapter's heading
+        const parts = [
+          { index: 0, title: 'Opening Credits', start: 0 },
+          { index: 1, title: 'Part One: Lady of Shadows', start: 12.47, speech: { ...prose('Chapter 1 There was a thing waiting in the darkness.'), heard: 'Chapter 1' } },
+          { index: 2, title: 'Chapter One', start: 12.666, speech: { ...prose('Chapter 1 There was a thing waiting in the darkness'), heading: true, heard: 'Chapter 1' } },
+          { index: 3, title: 'Chapter Two', start: 208.061, speech: { ...prose('Chapter 2 Aylin Ash River Galathenius'), heading: true, heard: 'Chapter 2' } }
+        ]
+        const pr = fakeResponse()
+        await LibraryItemController.retitleChapters.bind(apiRouter)({ user: user(), libraryItem, body: { chapters: parts }, params: { id: libraryItem.id } }, pr)
+        expect(pr.json.firstCall.args[0].partStarts).to.deep.equal([{ index: 1, why: 'part-shares-start' }])
+
         const bad = fakeResponse()
         await LibraryItemController.speechCheckChapters.bind(apiRouter)({ user: user(), libraryItem, body: { chapters: Array.from({ length: 16 }, (_, i) => ({ index: i + 1, start: i })) }, params: { id: libraryItem.id } }, bad)
         expect(bad.statusCode).to.equal(400)

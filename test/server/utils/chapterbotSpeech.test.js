@@ -937,8 +937,74 @@ describe('chapterbotSpeech', () => {
     })
   })
 
+  describe('a part heading before the chapter heading (part and chapter share one start)', () => {
+    // stored speech of the sweep: The Housemaid's Secret, The Housemaid Is Watching, The Drowning Woman, Six of Crows
+    const heardBehindPart = [
+      ['Chapter 1', 'Part 1. 1. Millie. 3 months earlier.', 'Chapter 1'],
+      ['Chapter 46', 'Part 2. 46. Wendy. You must th-', 'Chapter 46'],
+      ['Chapter 59', 'Part 3. 59. Millie. My head.', 'Chapter 59'],
+      ['Chapter 60', 'Part 3 60', 'Chapter 60'],
+      ['Chapter 74', 'Part 4. 74. Millie.', 'Chapter 74'],
+      ['Chapter 24', 'Part 2. Hazel. 24. I was warned about Benjamin Luevald before', 'Chapter 24'],
+      ['Chapter 37', "Part 3. Lee. 37. Somehow, I didn't scream.", 'Chapter 37'],
+      ['Chapter 1', 'Part 1. Li. 1. In sociological terms, they call it the fundamental attribution error.', 'Chapter 1'],
+      ['16. Inej', 'Part 3 Heart Sick 16 Inege Everything', 'Part 3'],
+      ['Chapter 12', 'Part 2. Chapter 12. The rain came down.', 'Chapter 12'],
+      ['Chapter Sixteen', 'Part 3. Bargaining. Chapter 16. Dawn was breaking as I arrived', 'Chapter 16']
+    ]
+    for (const [title, after, heard] of heardBehindPart) {
+      it(`hears "${title}" behind the part heading in "${after.slice(0, 40)}"`, () => {
+        const speech = assessSpeech(title, 'And now I will pay the ultimate price.', after)
+        expect(speech).to.include({ heading: true, late: false, early: false, heard })
+        expect(speech).to.have.keys(['before', 'after', 'heading', 'late', 'early', 'heard', 'expected'])
+      })
+    }
+
+    it('never hears another chapter behind a part heading', () => {
+      const notHeard = [
+        // the chapter number read out is another chapter's
+        ['Chapter 2', 'Part 1. Li. 1. In sociological terms, they call it'],
+        ['Chapter 45', 'Part 2. 46. Wendy. You must th-'],
+        ['Chapter 13', 'Part 2. Chapter 12. The rain came down.'],
+        ['17. Inej', 'Part 3 Heart Sick 16 Inege Everything'],
+        // the chapter heading is not in the clip (an epigraph after the part heading)
+        ['Chapter Eleven', "Part 2. Everything that's worth having is some trouble. L.M. Montgomery. Anne of Avonlea."],
+        // a number in the words after the part heading is no part name
+        ['Chapter 25', 'Part 2. 20. 25. Consensual non-consent is not uncommon'],
+        // "Chapter" is never a part name in front of a bare number ("Chapter 9 Live" is not "Chapter 9 - Liv")
+        ['Chapter 9 - Liv', 'Part 2. Chapter 9 Live Anudge Brandon in the ribs'],
+        // a number in the prose behind a part name
+        ['Chapter 3', 'Part 2. The long road. 3 days later we left.'],
+        // the part heading has to open the clip
+        ['Chapter 46', 'and then. Part 2. 46. Wendy.']
+      ]
+      for (const [title, after] of notHeard) expect(assessSpeech(title, 'x y z', after).heading, `${title} | ${after}`).to.equal(false)
+    })
+
+    it('leaves a part title and its own heading to the plain rules', () => {
+      expect(assessSpeech('Part One', '', 'Part 1. Chapter 1. It began.')).to.include({ heading: true, heard: 'Part 1' })
+      expect(assessSpeech('Part Two', '', 'Part 1. 1. Millie.').heading).to.equal(false)
+    })
+
+    it('hears a zero after a heading word ("Chapter 0" at the "Part Zero" of All the Light We Cannot See)', () => {
+      expect(heardHeading('Chapter 0. 7 August 1944.')).to.equal('Chapter 0')
+      expect(heardHeading('Part Zero')).to.equal('Part 0')
+      expect(heardHeading('Chapter zero one')).to.equal(null)
+      expect(heardHeading('Zero. The rain')).to.equal(null)
+    })
+
+    it('reads the part heading a clip opens with', () => {
+      const lead = (t) => chapterbotSpeech.leadingPartHeading(chapterbotSpeech.headingWords(t))
+      expect(lead('Part 2. Hazel. 24.')).to.deep.equal({ part: 'Part 2', end: 2 })
+      expect(lead('Part Twenty One: The End')).to.deep.equal({ part: 'Part 21', end: 3 })
+      expect(lead('Part. Of me')).to.equal(null)
+      expect(lead('Part of me wanted to stay')).to.equal(null)
+      expect(lead('The part 2')).to.equal(null)
+    })
+  })
+
   describe("the book's closing words in the list's closing run (atEnd)", () => {
-    const { closingWordsAtStart, storyEndedBefore, atListEnd } = chapterbotSpeech
+    const { bookClosingAtStart, storyEndedBefore, atListEnd } = chapterbotSpeech
 
     // real verdicts from the lab sweep: the last list entries sit on the closing words, whatever the list calls them
     const closing = [
@@ -968,7 +1034,10 @@ describe('chapterbotSpeech', () => {
       it(`${f.name}: back matter at the list's end`, () => {
         const speech = assessSpeech(f.title, f.before, f.after, { atEnd: true })
         expect(speech).to.include({ expected: false, heading: false, late: false, early: false, heard: null })
-        expect(speech).to.have.keys(['before', 'after', 'heading', 'late', 'early', 'heard', 'expected'])
+        // credits: true where the credits themselves open the clip (creditsAtStart), never on "The end." alone
+        const credits = speech.credits === true
+        expect(credits).to.equal(!/^the end\b/i.test(f.after) && !f.before.startsWith('The End'))
+        expect(speech).to.have.keys(['before', 'after', 'heading', 'late', 'early', 'heard', 'expected', ...(credits ? ['credits'] : [])])
       })
       it(`${f.name}: still expected anywhere else in the list`, () => {
         expect(assessSpeech(f.title, f.before, f.after).expected).to.equal(true)
@@ -993,9 +1062,9 @@ describe('chapterbotSpeech', () => {
 
     it("a chapter's own outro is no closing credits: that chapter began before the start", () => {
       const after = 'You have been listening to chapter twelve. This has been a Macmillan Audio production.'
-      expect(closingWordsAtStart(after)).to.equal(false)
+      expect(bookClosingAtStart(after)).to.equal(false)
       expect(assessSpeech('Chapter 12', 'and that was the end.', after, { atEnd: true }).expected).to.equal(true)
-      expect(closingWordsAtStart('This has been part one of The Wind, narrated by Jane Doe.')).to.equal(false)
+      expect(bookClosingAtStart('This has been part one of The Wind, narrated by Jane Doe.')).to.equal(false)
     })
 
     it('a heading heard at a start in the closing run is still reported', () => {
@@ -1003,14 +1072,14 @@ describe('chapterbotSpeech', () => {
       expect(speech).to.include({ heading: true, heard: 'Chapter 48', expected: true })
     })
 
-    it('closingWordsAtStart: "The end." or the credits from the first sentence on', () => {
-      expect(closingWordsAtStart('The End.')).to.equal(true)
-      expect(closingWordsAtStart('The end!  Thank you.')).to.equal(true)
-      expect(closingWordsAtStart("I hope you've enjoyed this unabridged production of The Amalfi Curse by Sarah Penner.")).to.equal(true)
-      expect(closingWordsAtStart('This concludes the reading of The Perfect Divorce, written by Jeneva Rose.')).to.equal(true)
-      expect(closingWordsAtStart('')).to.equal(false)
-      expect(closingWordsAtStart('He said it was the end.')).to.equal(false)
-      expect(closingWordsAtStart('The rain fell. This has been a Macmillan Audio production.')).to.equal(false)
+    it('bookClosingAtStart: "The end." or the credits from the first sentence on', () => {
+      expect(bookClosingAtStart('The End.')).to.equal(true)
+      expect(bookClosingAtStart('The end!  Thank you.')).to.equal(true)
+      expect(bookClosingAtStart("I hope you've enjoyed this unabridged production of The Amalfi Curse by Sarah Penner.")).to.equal(true)
+      expect(bookClosingAtStart('This concludes the reading of The Perfect Divorce, written by Jeneva Rose.')).to.equal(true)
+      expect(bookClosingAtStart('')).to.equal(false)
+      expect(bookClosingAtStart('He said it was the end.')).to.equal(false)
+      expect(bookClosingAtStart('The rain fell. This has been a Macmillan Audio production.')).to.equal(false)
     })
 
     it("storyEndedBefore: the before clip's last sentence is \"The end.\"", () => {

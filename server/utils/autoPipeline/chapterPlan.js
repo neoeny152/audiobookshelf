@@ -641,6 +641,77 @@ function applyRetitle(snap, T) {
 }
 
 /**
+ * Starts where a part of the book and a chapter share one start, which the speech check cannot confirm on its own
+ * (it checks one title against one clip). Each start returned is confirmed, keyed by its index, with why:
+ * - 'part-shares-start': a "Part N" title whose part has no audio of its own: the clip opens with the heading of the
+ *   next chapter ("Part One: Lady of Shadows" heard "Chapter 1"), the next start is within the clip (AFTER_SEC) and its
+ *   speech confirms that heading as its own (its title is it, heard right at its start). A clip with words before the
+ *   heading ("was the last. Chapter 1.") is not a part start that shares the chapter's start: the part starts mid-sentence.
+ * - 'part-read-as-chapter': the narrator calls the parts chapters: every "Part N" title whose clip opens with a heading
+ *   heard "Chapter N" with its own number ("Part Two" / "Chapter 2. 8 August 1944."), at least
+ *   PART_AS_CHAPTER_MIN_PARTS of them and no part start heard anything else.
+ * - 'part-heading-at-start': a chapter title whose clip opens with a part heading the chapter list has no entry for
+ *   ("Part 2. Everything that's worth having is some trouble. L.M. Montgomery." at "Chapter Eleven": the part's epigraph
+ *   fills the clip before the chapter heading), the starts before and after it confirm their own headings, and the
+ *   parts heard at chapter starts across the book come in increasing order (each part once).
+ * Never at a LATE or EARLY start, and only where the start's own heading was not heard.
+ *
+ * @param {{index: number, title: string, proposedStart?: number, start?: number, speech?: Object}[]} chapters - in order
+ * @returns {Map<number, string>} index -> why
+ */
+function findPartStarts(chapters) {
+  const out = new Map()
+  if (!Array.isArray(chapters)) return out
+  const ok = (c) => !!c?.speech && !c.speech.late && !c.speech.early
+  const ownHeading = (c) => c && c.index > 0 && ok(c) && c.speech.heading === true
+  const startOf = (c) => Number(c.proposedStart ?? c.start)
+  const headings = chapters.map((c) => titleHeading(c.title))
+  const partNumber = (h) => (h && /^Part \d+$/.test(h) ? Number(h.slice(5)) : null)
+  // the heading the clip opens with (its first word)
+  const opening = (c) => (ok(c) ? chapterbotSpeech.heardHeading(c.speech.after, { bare: c.speech.expected !== false, lead: 1 }) : null)
+
+  // the parts: titles "Part N" checked by the speech, with the heading their clip opens with
+  const parts = []
+  chapters.forEach((c, i) => {
+    const n = partNumber(headings[i])
+    if (n !== null && c.index > 0 && ok(c)) parts.push({ i, n, opens: opening(c) })
+  })
+  for (const { i, opens } of parts) {
+    const c = chapters[i]
+    const next = chapters[i + 1]
+    if (c.speech.heading === true || !opens || !next || headings[i + 1] !== opens || !ownHeading(next)) continue
+    const gap = startOf(next) - startOf(c)
+    if (Number.isFinite(gap) && gap >= 0 && gap <= chapterbotSpeech.AFTER_SEC) out.set(c.index, 'part-shares-start')
+  }
+  const heardAtParts = parts.filter((p) => p.opens && !out.has(chapters[p.i].index))
+  if (heardAtParts.length >= PART_AS_CHAPTER_MIN_PARTS && heardAtParts.every((p) => p.opens === `Chapter ${p.n}`)) {
+    for (const p of heardAtParts) if (chapters[p.i].speech.heading !== true) out.set(chapters[p.i].index, 'part-read-as-chapter')
+  }
+
+  // part headings at chapter starts, for parts the list has no entry for (from the clip itself: clients send the
+  // speech without `part`)
+  const listed = new Set(headings.filter((h) => partNumber(h) !== null))
+  const atChapters = []
+  chapters.forEach((c, i) => {
+    if (!(c.index > 0 && ok(c) && headings[i] && /^Chapter \d+$/.test(headings[i]))) return
+    const lead = chapterbotSpeech.leadingPartHeading(chapterbotSpeech.headingWords(c.speech.after))
+    if (lead && !listed.has(lead.part)) atChapters.push({ i, n: partNumber(lead.part) })
+  })
+  const increasing = atChapters.every((p, k) => k === 0 || p.n > atChapters[k - 1].n)
+  if (increasing) {
+    for (const { i } of atChapters) {
+      const c = chapters[i]
+      if (c.speech.heading === true) continue
+      if (ownHeading(chapters[i - 1]) && ownHeading(chapters[i + 1])) out.set(c.index, 'part-heading-at-start')
+    }
+  }
+  return out
+}
+
+/** 'part-read-as-chapter' needs at least this many parts heard as "Chapter N" */
+const PART_AS_CHAPTER_MIN_PARTS = 2
+
+/**
  * Strict v1 auto-apply policy over a (complete, speech-checked) snap response.
  *
  * Apply only if the source is aligned Audible chapters or a check of scanner chapters, the snap is complete without
@@ -670,7 +741,9 @@ function applyRetitle(snap, T) {
  * @param {string} params.source - 'aligned' | 'near' | 'scanner'
  * @param {Object} params.snap - merged snap response (chapters with confidence, reason, speech)
  * @param {string[]} [params.extra] - more global blockers (e.g. 'user-edited')
- * @returns {{apply: boolean, blockers: string[], failing: {index: number, why: string[]}[], headingsUnspoken: {confirmed: number, families: Object[]}|null, spokenTitles: {index: number, title: string}[], creditsConfirmed?: number}}
+ * A part and a chapter that share one start (findPartStarts) count as confirmed too; `partStarts` lists them.
+ *
+ * @returns {{apply: boolean, blockers: string[], failing: {index: number, why: string[]}[], headingsUnspoken: {confirmed: number, families: Object[]}|null, spokenTitles: {index: number, title: string}[], creditsConfirmed?: number, partStarts?: {index: number, why: string}[]}}
  */
 function evaluatePolicy({ source, snap, extra = [] }) {
   const blockers = [...extra]
@@ -695,6 +768,9 @@ function evaluatePolicy({ source, snap, extra = [] }) {
   // what a heading heard at its start is for a chapter, so the start is confirmed whatever the pause it was placed on
   const byCredits = (c) => c.speech?.credits === true && c.speech.expected === false && !c.speech.late && !c.speech.early
   let creditsConfirmed = 0
+  // a part and a chapter that share one start (findPartStarts)
+  const partStarts = findPartStarts(snap.chapters)
+  const byPart = (c) => partStarts.has(c.index)
 
   // file labels: a heading heard at the start confirms it (chapterbotSpeech.assessLabelSpeech), unless its number breaks
   // the run the other labels' numbers follow
@@ -715,10 +791,10 @@ function evaluatePolicy({ source, snap, extra = [] }) {
       else {
         if (s.late) why.push('late')
         if (s.early) why.push('early')
-        if (!(s.heading === true || s.expected === false || (titlesDiffer && headingAtStart(c)) || titleFromSpeech(c) || byGap(c))) why.push('heading-not-heard')
+        if (!(s.heading === true || s.expected === false || (titlesDiffer && headingAtStart(c)) || titleFromSpeech(c) || byGap(c) || byPart(c))) why.push('heading-not-heard')
       }
     }
-    if (c.speech && c.speech.heard && c.speech.heading === false && !titlesDiffer && !titleFromSpeech(c) && !byGap(c)) why.push('heard-other-heading')
+    if (c.speech && c.speech.heard && c.speech.heading === false && !titlesDiffer && !titleFromSpeech(c) && !byGap(c) && !byPart(c)) why.push('heard-other-heading')
     else if (labelOff.has(c.index)) why.push('heard-other-heading')
     if (c.retitle && !c.retitle.confident) why.push('title-unconfirmed')
     if (why.length) failing.push({ index: c.index, why })
@@ -726,7 +802,15 @@ function evaluatePolicy({ source, snap, extra = [] }) {
   const headingsUnspoken = unspoken.confirmed.size
     ? { confirmed: unspoken.confirmed.size, families: unspoken.families.filter((f) => f.accepted).map((f) => ({ key: f.key, kind: f.kind, members: f.members, confirmed: f.confirmed })) }
     : null
-  return { apply: !blockers.length && !failing.length, blockers, failing, headingsUnspoken, spokenTitles: unspoken.spokenTitles, ...(creditsConfirmed ? { creditsConfirmed } : {}) }
+  return {
+    apply: !blockers.length && !failing.length,
+    blockers,
+    failing,
+    headingsUnspoken,
+    spokenTitles: unspoken.spokenTitles,
+    ...(creditsConfirmed ? { creditsConfirmed } : {}),
+    ...(partStarts.size ? { partStarts: [...partStarts].map(([index, why]) => ({ index, why })) } : {})
+  }
 }
 
 /**
@@ -785,6 +869,7 @@ module.exports = {
   RECHECK_CLIP_SEC,
   recheckTargets,
   acceptRecheck,
+  findPartStarts,
   evaluatePolicy,
   summarizeFailing
 }

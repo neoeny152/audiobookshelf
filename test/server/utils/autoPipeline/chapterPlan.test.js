@@ -270,6 +270,120 @@ describe('autoPipeline chapterPlan', () => {
     })
   })
 
+  describe('a part and a chapter that share one start (findPartStarts)', () => {
+    const speech = (after, over = {}) => ({ heading: false, late: false, early: false, heard: null, expected: true, before: 'The end of the last chapter.', after, ...over })
+    const heard = (after, over = {}) => speech(after, { heading: true, ...over })
+    const snap = (rows) => ({
+      complete: true,
+      stats: { failedSegments: 0 },
+      chapters: rows.map(([title, start, s], i) => ({ index: i, title, proposedStart: start, reason: 'inside-pause', confidence: 'high', speech: i ? s : null }))
+    })
+    const policy = (rows) => plan.evaluatePolicy({ source: 'aligned', snap: snap(rows) })
+    const copy = (rows) => rows.map((r) => [...r])
+
+    it('confirms a part title whose part has no audio of its own (Queen of Shadows, The Green Mile)', () => {
+      const queen = [
+        ['Opening Credits', 0],
+        ['Part One: Lady of Shadows', 12.47, speech('Chapter 1 There was a thing waiting in the darkness. It was ancient and cruel and...', { heard: 'Chapter 1' })],
+        ['Chapter One', 12.666, heard('Chapter 1 There was a thing waiting in the darkness It was ancient and cruel and', { heard: 'Chapter 1' })],
+        ['Chapter Two', 208.061, heard('Chapter 2 Aylin Ash River Galathenius, Air of Fire', { heard: 'Chapter 2' })]
+      ]
+      expect([...plan.findPartStarts(snap(queen).chapters)]).to.deep.equal([[1, 'part-shares-start']])
+      expect(policy(queen)).to.deep.include({ apply: true, failing: [], partStarts: [{ index: 1, why: 'part-shares-start' }] })
+
+      // The Green Mile: "Part One" is 9 s without speech before "Chapter 1"
+      const mile = [
+        ['Foreword', 0],
+        ['Part One', 639.868, speech('Chapter 1', { heard: 'Chapter 1' })],
+        ['Chapter 1', 648.65, heard('Chapter 1 This happened in 1932, when the state', { heard: 'Chapter 1' })],
+        ['Chapter 2', 1265.021, heard('Chapter 2 1932 was the year of John Coffey.', { heard: 'Chapter 2' })]
+      ]
+      expect(policy(mile).failing).to.deep.equal([])
+    })
+
+    it('never confirms a part start that cuts a sentence, sits away from the chapter or names another chapter', () => {
+      const rows = (partAfter, nextTitle = 'Chapter 1', nextStart = 7845.521, nextSpeech = heard('Chapter 1 The nursing home where I am', { heard: 'Chapter 1' })) => [
+        ['Chapter 8', 0],
+        ['Part Two', 7839.522, speech(partAfter, { heard: 'Chapter 1' })],
+        [nextTitle, nextStart, nextSpeech],
+        ['Chapter 2', 8114.606, heard('Chapter 2 The mouse came back', { heard: 'Chapter 2' })]
+      ]
+      // The Green Mile's "Part Two" starts inside "John Coffey | was the last."
+      expect(policy(rows('was the last. Chapter 1. The nursing home where I am')).failing).to.deep.equal([{ index: 1, why: ['heading-not-heard', 'heard-other-heading'] }])
+      expect(policy(rows('Chapter 1. The nursing home where I am')).failing).to.deep.equal([])
+      // the next start is not within the clip
+      expect(policy(rows('Chapter 1. The nursing home', 'Chapter 1', 7839.522 + 30)).failing.map((f) => f.index)).to.deep.equal([1])
+      // the next title is another chapter, or its own heading is not heard
+      expect(policy(rows('Chapter 1. The nursing home', 'Chapter 5', 7845.521, heard('Chapter 5 The nursing home', { heard: 'Chapter 5' }))).failing.map((f) => f.index)).to.deep.equal([1])
+      expect(policy(rows('Chapter 1. The nursing home', 'Chapter 1', 7845.521, speech('The nursing home where I am'))).failing.map((f) => f.index)).to.deep.equal([1, 2])
+    })
+
+    it('confirms parts the narrator calls chapters, every one with its own number (All the Light We Cannot See)', () => {
+      const light = [
+        ['Opening Credits', 0],
+        ['Part Zero', 94.815, speech('Chapter 0. 7 August 1944.', { heard: 'Chapter 0' })],
+        ['Chapter 1', 106.775, heard('At dusk they pour from the sky.')],
+        ['Part One', 1549.937, speech('Chapter 1. 1934.', { heard: 'Chapter 1' })],
+        ['Chapter 9', 1555.071, heard('Museum National Distoir Natural')],
+        ['Part Two', 10419.961, speech('Chapter 2. 8 August 1944. Sammalo.', { heard: 'Chapter 2' })],
+        ['Chapter 32', 10425.001, heard('Samalo. Doors soar away from their frames.')]
+      ]
+      expect([...plan.findPartStarts(snap(light).chapters)]).to.deep.equal([
+        [1, 'part-read-as-chapter'],
+        [3, 'part-read-as-chapter'],
+        [5, 'part-read-as-chapter']
+      ])
+      expect(policy(light).failing).to.deep.equal([])
+      // one part heard with another number: the parts are not read as chapters
+      const off = copy(light)
+      off[5][2] = speech('Chapter 7. 8 August 1944. Sammalo.', { heard: 'Chapter 7' })
+      expect(plan.findPartStarts(snap(off).chapters).size).to.equal(0)
+      // a single part heard as "Chapter 0" is not enough
+      expect(plan.findPartStarts(snap(light.slice(0, 3)).chapters).size).to.equal(0)
+    })
+
+    it('confirms a part heading at a chapter start when the list has no entry for the part (This Summer Will Be Different)', () => {
+      const summer = [
+        ['This Summer Will Be Different', 0],
+        ['Chapter Ten', 8227.901, heard('10. Now. Felix is crouched in front of the fridge', { heard: 'Chapter 10' })],
+        ['Chapter Eleven', 8869.505, speech("Part 2. Everything that's worth having is some trouble. L.M. Montgomery. Anne of Avonlea.", { heard: 'Part 2' })],
+        ['Chapter Twelve', 9565.591, heard('12. Summer. Four years ago.', { heard: 'Chapter 12' })],
+        ['Chapter Thirty Six', 32754.026, heard('36. Now. October.', { heard: 'Chapter 36' })],
+        ['Chapter Thirty Seven', 32840.984, speech("Part 3. I don't want sunbursts and marble halls. I just want you. L.M. Montgomery.", { heard: 'Part 3' })],
+        ['Chapter Thirty Eight', 33003.769, heard('38. Now. December.', { heard: 'Chapter 38' })]
+      ]
+      expect(policy(summer)).to.deep.include({
+        apply: true,
+        failing: [],
+        partStarts: [
+          { index: 2, why: 'part-heading-at-start' },
+          { index: 5, why: 'part-heading-at-start' }
+        ]
+      })
+
+      // the start before it is not confirmed
+      const prev = copy(summer)
+      prev[1][2] = speech('Felix is crouched in front of the fridge')
+      expect(policy(prev).failing.map((f) => f.index)).to.deep.equal([1, 2])
+      // the list has an entry for that part: the chapter start is not the part's
+      const listed = copy(summer)
+      listed[0][0] = 'Part 2'
+      expect(policy(listed).failing.map((f) => f.index)).to.include(2)
+      // the parts heard at chapter starts are out of order
+      const order = copy(summer)
+      order[5][2] = speech("Part 1. I don't want sunbursts and marble halls.", { heard: 'Part 1' })
+      expect(policy(order).failing.map((f) => f.index)).to.deep.equal([2, 5])
+      // words before the part heading
+      const words = copy(summer)
+      words[2][2] = speech("and then. Part 2. Everything that's worth having is some trouble.", { heard: 'Part 2' })
+      expect(policy(words).failing.map((f) => f.index)).to.deep.equal([2])
+      // a LATE start never
+      const late = copy(summer)
+      late[2][2] = speech("Part 2. Everything that's worth having is some trouble.", { late: true })
+      expect(policy(late).failing.map((f) => f.index)).to.include(2)
+    })
+  })
+
   describe('titles from the speech (retitleFromSpeech, applyRetitle)', () => {
     const speech = (over = {}) => ({ heading: false, late: false, early: false, heard: null, expected: true, before: '', after: '', ...over })
     /**

@@ -1868,6 +1868,7 @@ class AutoPipelineManager extends EventEmitter {
       // place (offered in the chapter editor and the review, never applied)
       const unspoken = evaluation.headingsUnspoken ? { ...evaluation.headingsUnspoken, spokenTitles: evaluation.spokenTitles.length } : null
       const base = { ...keep, current: kind, source, diffSec: source.diffSec ?? null, count: proposed.length, failing: evaluation.failing, blockers: evaluation.blockers, ...(retitled ? { retitled } : {}), ...(unspoken ? { headingsUnspoken: unspoken } : {}), ...(evaluation.creditsConfirmed ? { creditsConfirmed: evaluation.creditsConfirmed } : {}) }
+      if (evaluation.partStarts) this.log(state, 'chapters', `a part and a chapter share one start: ${evaluation.partStarts.length} starts confirmed (${[...new Set(evaluation.partStarts.map((p) => p.why))].join(', ')})`)
       if (unspoken) this.log(state, 'chapters', `headings not read by the narrator: ${unspoken.confirmed} starts confirmed by the chapter gap (${unspoken.families.map((f) => `"${f.key}"`).join(', ')})${unspoken.spokenTitles ? `; ${unspoken.spokenTitles} spoken headings offered as titles` : ''}`)
       if (evaluation.creditsConfirmed) this.log(state, 'chapters', `front or back matter: ${evaluation.creditsConfirmed} starts confirmed by the closing credits heard right at them`)
       if (retitled?.kind === 'labels') this.log(state, 'chapters', `titles from the speech: the chapters were named after their files; ${retitled.titles} named after the heading heard at their start`)
