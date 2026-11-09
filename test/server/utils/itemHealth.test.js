@@ -61,6 +61,18 @@ describe('itemHealth', () => {
     expect(health({ asin: null, state: { match: { result: 'needs-review', reason: 'no-match', confidence: null } } }).issues[0]).to.equal('unmatched')
   })
 
+  it('the book on Audible only in editions that do not fit the audio: other-edition, with that edition', () => {
+    // Pretty Girls: 1200 min of audio read by Kathleen Early, Audible's only English edition (same narrator) 1086 min
+    const edition = { asin: 'B0DT4ZPZYG', title: 'Pretty Girls', narrator: 'Kathleen Early', runtimeMin: 1086.36, audioMin: 1200.3, diffPct: 9.5, sameNarrator: 'same', region: 'us' }
+    const result = health({ asin: null, state: { match: { result: 'needs-review', reason: 'other-edition', confidence: 75, edition } } })
+    expect(result.match).to.deep.equal({ asin: null, confidence: 75, reason: 'other-edition', edition })
+    expect(result.issues[0]).to.equal('other-edition')
+    expect(result.issues).to.not.include('low-confidence')
+    expect(result.next).to.equal('match')
+    // matched by hand since: nothing about the match is an issue any more
+    expect(health({ asin: 'B0DT4ZPZYG', state: { match: { result: 'needs-review', reason: 'other-edition', confidence: 75, edition } } }).issues).to.not.include('other-edition')
+  })
+
   it('chapter count differs from the Audible source the pipeline looked up', () => {
     const state = { chapters: { source: { kind: 'aligned', asin: ASIN, chapters: 50, runtimeSec: 2000 } } }
     const result = health({ state })

@@ -17,7 +17,7 @@ const chapterSnapRunner = require('../utils/chapterSnapRunner')
 const { applyChapters, isValidChapterPayload } = require('../utils/applyChapters')
 const { PipelineStore } = require('../utils/autoPipeline/store')
 const { normalizeAutoPipelineSettings, isGateOn, effectiveProvider, isAudibleProvider, regionForProvider } = require('../utils/autoPipeline/settings')
-const { itemForScoring, pickMatch, scoreCandidate, isOtherBook, fileRegionOf, isBlurbSubtitle, searchTitleFor, MAX_CANDIDATES, KEEP_CANDIDATES } = require('../utils/autoPipeline/matchScore')
+const { itemForScoring, pickMatch, scoreCandidate, isOtherBook, fileRegionOf, isBlurbSubtitle, searchTitleFor, isSameBookOtherRuntime, isCloseEdition, storesForLanguage, otherEditionOf, expectedLanguage, MAX_CANDIDATES, KEEP_CANDIDATES } = require('../utils/autoPipeline/matchScore')
 const chapterPlan = require('../utils/autoPipeline/chapterPlan')
 const { getItemHealth } = require('../utils/itemHealth')
 
@@ -1114,7 +1114,12 @@ class AutoPipelineManager extends EventEmitter {
    * - title-search: no ASIN, an ASIN no region knows (bogus), one that is plainly another book, or an
    *   other-region edition below the threshold: a title + author search in the library's region, then in the
    *   file's region when the tags name one. A match above the threshold replaces such an ASIN.
-   * Below the threshold the book waits for review with the best candidates of every path.
+   * - title-search-other-store: the searches found the book (title and author agree) but no edition whose runtime fits
+   *   the audio: the other Audible stores of the book's language are searched for the file's edition.
+   * When a search matches nothing, a result that is the book and only its runtime holds back is scored again with the
+   * runtime of its Audible chapters (measuredRuntimes): the catalogue runtime is rounded and can be a placeholder.
+   * Below the threshold the book waits for review with the best candidates of every path; when the best one is the
+   * book in an edition that does not fit the audio, as `other-edition` with that edition (state.match.edition).
    */
   async stepMatching(state, libraryItem, library, settings) {
     const media = libraryItem.media
@@ -1199,14 +1204,43 @@ class AutoPipelineManager extends EventEmitter {
 
     // title + author search: the library's region, then the store the file comes from
     const regions = [libraryRegion, ...(fileRegion && fileRegion !== libraryRegion ? [fileRegion] : [])]
-    for (const region of regions) {
+    /** the language of the audio: a candidate in another one is a translation, not an edition */
+    const language = expectedLanguage(item, libraryRegion)
+    const searchRegion = async (region, path) => {
       const searchProvider = region === libraryRegion ? provider : `audible.${region}`
       const results = await this.titleSearch(finder, libraryItem, item, searchProvider)
-      const decision = this.annotate(pickMatch(item, results, minConfidence), region === libraryRegion ? 'title-search' : 'title-search-file-region', region)
+      let picked = pickMatch(item, results, minConfidence)
+      // only when the catalogue runtimes decide nothing: a match they make is never re-scored
+      if (picked.result !== 'matched') picked = pickMatch(item, await this.measuredRuntimes(state, finder, item, results, region, language), minConfidence)
+      const decision = this.annotate(picked, path, region)
       decisions.push(decision)
       paths.push({ path: decision.path, region, result: decision.result, confidence: decision.confidence })
       this.logDecision(state, `title search "${searchTitleFor(item)}" in region ${region}`, decision)
+      return decision
+    }
+    for (const region of regions) {
+      const decision = await searchRegion(region, region === libraryRegion ? 'title-search' : 'title-search-file-region')
       if (decision.result === 'matched') return this.applyMatch(state, libraryItem, library, settings, decision, { provider, minConfidence, existingAsin, paths, fileEdition, asinCheck })
+    }
+
+    // the book was found but no edition's runtime fits the audio: the other Audible stores of its language may sell
+    // the file's edition (a UK recording, the original release of a book one store only sells re-released)
+    const sameBook = () =>
+      decisions
+        .filter((d) => d.result === 'needs-review' && d.reason === 'low-confidence')
+        .flatMap((d) => d.candidates)
+        .filter((c) => isSameBookOtherRuntime(c, language))
+        .sort((a, b) => b.confidence - a.confidence)[0] || null
+    const near = sameBook()
+    if (near) {
+      const searched = new Set(regions)
+      const storeLanguage = near.language || language
+      const stores = storesForLanguage(storeLanguage).filter((r) => !searched.has(r))
+      if (stores.length) this.log(state, 'matching', `"${near.title}" (${near.asin}, ${near.durationMin} min) is the book but not this audio's runtime: searching the ${storeLanguage} stores ${stores.join(', ')}`)
+      for (const region of stores) {
+        const decision = await searchRegion(region, 'title-search-other-store')
+        if (decision.result === 'matched') return this.applyMatch(state, libraryItem, library, settings, decision, { provider, minConfidence, existingAsin, paths, fileEdition, asinCheck })
+      }
     }
 
     // no path decided: review, with the best candidates of every path
@@ -1216,7 +1250,15 @@ class AutoPipelineManager extends EventEmitter {
       .sort((a, b) => b.confidence - a.confidence)
       .filter((c, i, all) => all.findIndex((o) => o.asin === c.asin) === i)
       .slice(0, KEEP_CANDIDATES)
-    const reason = best?.reason || 'no-match'
+    let reason = best?.reason || 'no-match'
+    // the best candidate is the book, only its edition is not this audio's: say so (the review decides; its Audible
+    // chapters can never be this audio's)
+    const closest = reason === 'low-confidence' ? sameBook() : null
+    const edition = closest && candidates[0]?.asin === closest.asin && isCloseEdition(closest) ? { ...otherEditionOf(item, closest), region: closest.region } : null
+    if (edition) {
+      reason = 'other-edition'
+      this.log(state, 'matching', `other edition: Audible has "${edition.title}" (${edition.asin}/${edition.region}) at ${edition.runtimeMin} min, the audio is ${edition.audioMin} min (${edition.diffPct} % off, narrator ${edition.sameNarrator}); no store sells an edition that fits`)
+    }
     state.match = {
       result: 'needs-review',
       reason,
@@ -1230,6 +1272,7 @@ class AutoPipelineManager extends EventEmitter {
       ...(existingAsin ? { existingAsin } : {}),
       ...(asinCheck ? { asinCheck } : {}),
       ...(fileEdition ? { fileEdition } : {}),
+      ...(edition ? { edition } : {}),
       candidates
     }
     if (state.dryRun) state.match.would = `would need review: match ${reason}${best?.confidence !== null && best?.confidence !== undefined ? ` (best ${best.confidence} %)` : ''}`
@@ -1250,6 +1293,37 @@ class AutoPipelineManager extends EventEmitter {
           .join(', ')}${c.caps.length ? `; capped by ${c.caps.join(', ')}` : ''}]`
     )
     this.log(state, 'matching', `${what}: ${decision.result}${decision.reason ? ` (${decision.reason})` : ''}; ${scores.join(' | ') || 'no candidates'}`)
+  }
+
+  /**
+   * The search results with the runtime Audible measured for an edition's chapters in place of its catalogue runtime,
+   * for the results that are the book and are held back by their runtime alone (isSameBookOtherRuntime). The catalogue
+   * runtime is rounded to the minute and can be a placeholder (a pre-release keeps it after the audio is out: Invisible
+   * Women 720 min, its chapters 564.8 min); the chapter runtime is the length of the audio the chapters are for, the
+   * runtime the chapters step compares. A result whose chapters cannot be had keeps its catalogue runtime. Only asked
+   * for when the catalogue runtimes match nothing, so a match they make costs no extra requests and never changes.
+   *
+   * @returns {Promise<Object[]>}
+   */
+  async measuredRuntimes(state, finder, item, results, region, language = null) {
+    const out = []
+    for (const r of results) {
+      if (!r?.asin || !isSameBookOtherRuntime(scoreCandidate(item, r), language)) {
+        out.push(r)
+        continue
+      }
+      const data = await finder.findChapters(r.asin, region).catch(() => null)
+      // with or without Audible's branding, whichever is closer to the audio, as the chapters step compares them
+      const { runtimeSec } = chapterPlan.pickAudibleSource(data, item.durationSec)
+      if (!Number.isFinite(runtimeSec) || runtimeSec <= 0) {
+        out.push(r)
+        continue
+      }
+      const measured = Math.round((runtimeSec / 60) * 100) / 100
+      if (Math.abs(measured - r.duration) >= 1) this.log(state, 'matching', `${r.asin}/${region}: catalogue runtime ${r.duration} min, its chapters ${measured} min`)
+      out.push({ ...r, duration: measured, catalogDuration: r.duration })
+    }
+    return out
   }
 
   /**

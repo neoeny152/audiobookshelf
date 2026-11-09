@@ -29,7 +29,13 @@ function getItemHealth({ libraryItem, pipelineState, scannerChapters, processing
   const flagged = audioFiles.filter((af) => needsRepair(af))
 
   const pipelineMatch = pipelineState?.match?.result && pipelineState.match.result !== 'matched' ? pipelineState.match : null
-  const match = { asin: media.asin || null, confidence: pipelineMatch?.confidence ?? null, reason: pipelineMatch?.reason ?? null }
+  const match = {
+    asin: media.asin || null,
+    confidence: pipelineMatch?.confidence ?? null,
+    reason: pipelineMatch?.reason ?? null,
+    // the book is on Audible, but only in editions whose runtime does not fit this audio
+    ...(pipelineMatch?.reason === 'other-edition' && pipelineMatch.edition ? { edition: pipelineMatch.edition } : {})
+  }
 
   const current = media.chapters || []
   const kind = chapterPlan.classifyChapters(current, scannerChapters, pipelineState?.chapters?.appliedHash)
@@ -56,7 +62,7 @@ function getItemHealth({ libraryItem, pipelineState, scannerChapters, processing
   if (audioFiles.length) {
     // a single-file item is never repaired (as on the Tools page): its chapters stay blocked, there is nothing to offer
     if (flagged.length && !libraryItem.isFile) issues.push('seek-index')
-    if (!match.asin) issues.push(LOW_CONFIDENCE_REASONS.has(match.reason) ? 'low-confidence' : 'unmatched')
+    if (!match.asin) issues.push(match.edition ? 'other-edition' : LOW_CONFIDENCE_REASONS.has(match.reason) ? 'low-confidence' : 'unmatched')
     if (kind === 'scanner' || kind === 'none') issues.push('chapters-from-files')
     if (chapters.end !== null && Math.abs(chapters.end - (stored + drift)) > chapterPlan.NEAR_SEC) issues.push('chapters-length')
     if (audible?.edition === 'mismatch') {
@@ -67,7 +73,7 @@ function getItemHealth({ libraryItem, pipelineState, scannerChapters, processing
   }
   let next = null
   if (issues.includes('seek-index')) next = 'repair'
-  else if (issues.includes('unmatched') || issues.includes('low-confidence')) next = 'match'
+  else if (issues.includes('unmatched') || issues.includes('low-confidence') || issues.includes('other-edition')) next = 'match'
   else if (issues.some((i) => i.startsWith('chapters-'))) next = 'chapters'
 
   return {

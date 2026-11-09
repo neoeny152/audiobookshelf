@@ -608,6 +608,108 @@ describe('AutoPipelineManager', () => {
       expect(bookFinder.findChapters.calledOnceWith('B0UKONLY01', 'uk')).to.equal(true)
     })
 
+    describe('the book with another runtime (Full Library: match-duration-mismatch)', () => {
+      const providers = () => bookFinder.search.args.map((a) => a[1])
+
+      it("a catalogue runtime that is not the audio's: the edition's chapter runtime decides (Invisible Women 720 min, its chapters 564.8)", async () => {
+        bookFinder.results = [candidate({ duration: (T / 60) * 1.27, language: 'English' })]
+        await setLibrarySettings({ autoEpub: false })
+        const id = await createItem()
+        await addItems([id])
+        await runAll()
+        const state = stateOf(id)
+        expect(state.match).to.include({ result: 'matched', asin: ASIN, path: 'title-search', region: 'us' })
+        expect(state.match.confidence).to.be.at.least(95)
+        expect(state.match.candidates[0]).to.include({ durationMin: 66.67, catalogDurationMin: (T / 60) * 1.27 })
+        // the US search decided: no other store is asked
+        expect(providers()).to.deep.equal(['audible'])
+        expect(state.chapters).to.include({ result: 'applied' })
+      })
+
+      it("a match the catalogue runtimes make is never re-scored: no chapter request in the match step", async () => {
+        bookFinder.results = [candidate({ duration: T / 60 + 1 })]
+        await setLibrarySettings({ autoEpub: false, autoChapters: false })
+        const id = await createItem()
+        await addItems([id])
+        await runAll()
+        expect(stateOf(id).match).to.include({ result: 'matched', asin: ASIN })
+        expect(bookFinder.findChapters.called).to.equal(false)
+      })
+
+      it("another edition in the library's store, the audio's in another English store (Leviathan Wakes: US 2017 re-release, UK 2015 edition)", async () => {
+        const US = 'B0USLONG01'
+        const UK = 'B0UKFITS01'
+        bookFinder.search = sinon.spy(async (li, provider) => {
+          if (provider === 'audible') return [candidate({ asin: US, duration: (T / 60) * 1.09, language: 'English' })]
+          if (provider === 'audible.uk') return [candidate({ asin: UK, language: 'English' })]
+          return []
+        })
+        bookFinder.findChapters = sinon.spy(async (asin) => (asin === US ? audibleChapters({ runtimeMs: T * 1090 }) : audibleChapters()))
+        await setLibrarySettings({ autoEpub: false })
+        const id = await createItem()
+        await addItems([id])
+        await runAll()
+        const state = stateOf(id)
+        expect(state.match).to.include({ result: 'matched', asin: UK, path: 'title-search-other-store', region: 'uk', applied: true })
+        expect(state.match.paths.map((p) => [p.path, p.region, p.result])).to.deep.equal([
+          ['title-search', 'us', 'needs-review'],
+          ['title-search-other-store', 'uk', 'matched']
+        ])
+        // stops at the first store that has it
+        expect(providers()).to.deep.equal(['audible', 'audible.uk'])
+        expect((await getItem(id)).media.asin).to.equal(UK)
+        // the chapters are that store's edition's
+        expect(bookFinder.findChapters.lastCall.args).to.deep.equal([UK, 'uk'])
+        expect(state.chapters).to.include({ result: 'applied' })
+        expect(state.chapters.source).to.include({ asin: UK, region: 'uk', kind: 'aligned' })
+      })
+
+      it('no store sells an edition that fits: review as other-edition with the closest edition, nothing written (Pretty Girls)', async () => {
+        bookFinder.results = [candidate({ duration: (T / 60) * 1.1, language: 'English' })]
+        bookFinder.chapters = audibleChapters({ runtimeMs: T * 1100 })
+        const id = await createItem()
+        await addItems([id])
+        await runAll()
+        const state = stateOf(id)
+        expect(state).to.include({ status: 'needs-review', reason: 'match: other-edition' })
+        expect(state.match).to.include({ result: 'needs-review', reason: 'other-edition', asin: ASIN })
+        expect(state.match.edition).to.deep.equal({ asin: ASIN, title: 'Dungeon Crawler Carl', narrator: 'Jeff Hays', runtimeMin: 73.33, audioMin: 66.7, diffPct: 10, sameNarrator: 'same', region: 'us' })
+        expect(providers()).to.deep.equal(['audible', 'audible.uk', 'audible.ca', 'audible.au', 'audible.in'])
+        expect((await getItem(id)).media.asin).to.equal(null)
+        expect(events('item_updated')).to.have.length(0)
+      })
+
+      it('another book or a translation: no other store is searched and the review stays low-confidence', async () => {
+        for (const [name, result] of [
+          ['other-book', candidate({ title: 'Another Book Entirely', duration: (T / 60) * 1.1, language: 'English' })],
+          ['translation', candidate({ title: 'Dungeon Crawler Carl - Die Apokalypse', duration: (T / 60) * 1.1, language: 'German' })]
+        ]) {
+          bookFinder.search.resetHistory()
+          bookFinder.findChapters.resetHistory()
+          bookFinder.results = [result]
+          const id = await createItem({ dir: makeDir(name) })
+          await addItems([id])
+          await runAll()
+          expect(stateOf(id), name).to.include({ status: 'needs-review', reason: 'match: low-confidence' })
+          expect(stateOf(id).match.edition, name).to.equal(undefined)
+          expect(providers(), name).to.deep.equal(['audible'])
+          expect(bookFinder.findChapters.called, name).to.equal(false)
+        }
+      })
+
+      it('audio far shorter than every edition (Nemesis Games 471 of 1087 min): the stores are searched, the review stays low-confidence', async () => {
+        bookFinder.results = [candidate({ duration: (T / 60) * 2.3, language: 'English' })]
+        bookFinder.chapters = audibleChapters({ runtimeMs: T * 2300 })
+        const id = await createItem()
+        await addItems([id])
+        await runAll()
+        expect(stateOf(id)).to.include({ status: 'needs-review', reason: 'match: low-confidence' })
+        expect(stateOf(id).match.edition).to.equal(undefined)
+        expect(providers()).to.have.length(5)
+      })
+    })
+
+
     it('a bogus ASIN and no confident title match: review with the candidates, nothing written', async () => {
       bookFinder.asins = { B0BOGUS001: 'missing' }
       bookFinder.results = [candidate({ title: 'Another Book', asin: 'B0WRONG002' })]
@@ -1748,8 +1850,9 @@ describe('AutoPipelineManager', () => {
       }
       // another narrator: 91 %, under the library's 95 %
       expect((await run('n', candidate({ narrator: 'Someone Else' }))).match).to.include({ result: 'matched', confidence: 91, minConfidence: 90 })
-      // 4 minutes longer: 89 %
-      expect(await run('d', candidate({ duration: T / 60 + 4 }))).to.include({ status: 'needs-review', reason: 'match: low-confidence' })
+      // 4 minutes longer, its chapters too: 89 %, the book in another edition
+      bookFinder.chapters = audibleChapters({ runtimeMs: (T + 240) * 1000 })
+      expect(await run('d', candidate({ duration: T / 60 + 4 }))).to.include({ status: 'needs-review', reason: 'match: other-edition' })
     })
 
     it('applies the chapters that passed and keeps the proposal; approving it unchanged applies the rest', async () => {

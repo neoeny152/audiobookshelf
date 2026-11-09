@@ -1,6 +1,6 @@
 const { expect } = require('chai')
 
-const { scoreCandidate, pickMatch, titleVariants, itemForScoring, regionForLocale, fileRegionOf, isBlurbSubtitle, searchTitleFor, isOtherBook } = require('../../../../server/utils/autoPipeline/matchScore')
+const { scoreCandidate, pickMatch, titleVariants, itemForScoring, regionForLocale, fileRegionOf, isBlurbSubtitle, searchTitleFor, isOtherBook, isSameBookOtherRuntime, storesForLanguage, otherEditionOf, languageName, expectedLanguage } = require('../../../../server/utils/autoPipeline/matchScore')
 
 // Dungeon Crawler Carl, book 1: about 13 h 40 min
 const DCC_MIN = 820
@@ -206,10 +206,11 @@ describe('autoPipeline matchScore', () => {
         authors: [{ name: 'A. Writer' }],
         narrators: ['Jo Reader'],
         duration: 3600,
-        series: [{ name: 'Ice', bookSeries: { sequence: '3' } }]
+        series: [{ name: 'Ice', bookSeries: { sequence: '3' } }],
+        language: 'eng'
       }
     }
-    expect(itemForScoring(li)).to.deep.equal({ title: 'Black Ice', subtitle: '', authors: ['A. Writer'], narrators: ['Jo Reader'], durationSec: 3600, series: [{ name: 'Ice', sequence: '3' }] })
+    expect(itemForScoring(li)).to.deep.equal({ title: 'Black Ice', subtitle: '', authors: ['A. Writer'], narrators: ['Jo Reader'], durationSec: 3600, series: [{ name: 'Ice', sequence: '3' }], language: 'english' })
   })
 
   it('itemForScoring uses the measured length of MP3s without a seek header', () => {
@@ -283,3 +284,92 @@ describe('autoPipeline matchScore fallbacks', () => {
     expect(isOtherBook(scoreCandidate(dcc, candidate({ author: 'Somebody Else' })))).to.equal(false)
   })
 })
+  describe('the same book with another runtime (Full Library cases, Audible US 2026-11)', () => {
+    // item = the audio (minutes from the lab's measured length), candidates = Audible search results
+    const pretty = item({ title: 'Pretty Girls', authors: ['Karin Slaughter'], narrators: ['Kathleen Early'], durationSec: 1200.3 * 60 })
+    const prettyUs = candidate({ title: 'Pretty Girls', subtitle: null, author: 'Karin Slaughter', narrator: 'Kathleen Early', duration: 1086, series: null, asin: 'B0DT4ZPZYG', language: 'English' })
+    const prettyDe = candidate({ title: 'Pretty Girls (German edition)', subtitle: null, author: 'Karin Slaughter', narrator: 'Nina Petri, Dietmar Wunder', duration: 478, series: null, asin: 'B0B42V62QR', language: 'German' })
+
+    it('isSameBookOtherRuntime: title and author agree, only the runtime holds the score back', () => {
+      const score = scoreCandidate(pretty, prettyUs)
+      expect(score.confidence).to.equal(75)
+      expect(score.language).to.equal('english')
+      expect(isSameBookOtherRuntime(score)).to.equal(true)
+      expect(isSameBookOtherRuntime(score, 'english')).to.equal(true)
+      // Wedding People: 697 min of audio, Audible US 733 min, narrator Helen Laser on both
+      const wedding = item({ title: 'The Wedding People - A Novel', authors: ['Alison Espach'], narrators: ['Helen Laser'], durationSec: 697.5 * 60 })
+      const weddingUs = scoreCandidate(wedding, candidate({ title: 'The Wedding People', subtitle: null, author: 'Alison Espach', narrator: 'Helen Laser', duration: 733, series: null, asin: 'B0CKM5R899' }))
+      expect(weddingUs.confidence).to.be.below(90)
+      expect(isSameBookOtherRuntime(weddingUs)).to.equal(true)
+    })
+
+    it('isSameBookOtherRuntime: never for another book, another author, a fitting runtime or a translation', () => {
+      // The Butcher Game (the sequel): title 0.61
+      const butcher = item({ title: 'The Butcher and the Wren: A Novel', authors: ['Alaina Urquhart'], narrators: ['Sophie Amoss', 'Joe Knezevich'], durationSec: 417 * 60 })
+      expect(isSameBookOtherRuntime(scoreCandidate(butcher, candidate({ title: 'The Butcher Game', subtitle: null, author: 'Alaina Urquhart', narrator: 'Sophie Amoss, Joe Knezevich', duration: 583, series: null, asin: 'B0FKTTD5DP' })))).to.equal(false)
+      expect(isSameBookOtherRuntime(scoreCandidate(pretty, { ...prettyUs, author: 'Lisa Gardner' }))).to.equal(false)
+      // the runtime fits: nothing to look for
+      expect(isSameBookOtherRuntime(scoreCandidate(pretty, { ...prettyUs, duration: 1200 }))).to.equal(false)
+      // no runtime at all is not "another runtime"
+      expect(isSameBookOtherRuntime(scoreCandidate(pretty, { ...prettyUs, duration: 0 }))).to.equal(false)
+      // the German edition: the title is the same, but it is a translation
+      expect(isSameBookOtherRuntime(scoreCandidate(pretty, prettyDe), 'english')).to.equal(false)
+      // a number in the title the candidate does not have is another book of a series
+      expect(isSameBookOtherRuntime(scoreCandidate(item({ title: 'Dungeon Crawler Carl 02' }), candidate({ duration: DCC_MIN * 1.06 })))).to.equal(false)
+      expect(isSameBookOtherRuntime(null)).to.equal(false)
+    })
+
+    it('a language tag on the item caps a translation (Vicious: the German edition no longer outranks the English ones)', () => {
+      const vicious = item({ title: 'Vicious', authors: ['V. E. Schwab'], narrators: ['Noah Michael Levine'], durationSec: 596 * 60, language: 'english' })
+      const german = scoreCandidate(vicious, candidate({ title: 'Vicious - Das Böse in uns', subtitle: null, author: 'V. E. Schwab', narrator: 'Jacob Weigert', duration: 623, series: null, asin: '3732454290', language: 'German' }))
+      expect(german.caps).to.include('language')
+      expect(german.confidence).to.be.at.most(60)
+      const english = scoreCandidate(vicious, candidate({ title: 'Vicious', subtitle: null, author: 'V. E. Schwab', narrator: 'Jeremy Arthur', duration: 563, series: null, asin: 'B09N7PX86F', language: 'English' }))
+      expect(english.caps).to.deep.equal([])
+      expect(english.confidence).to.be.above(german.confidence)
+      // no language tag, or one this code does not know: no cap
+      expect(scoreCandidate({ ...vicious, language: null }, candidate({ title: 'Vicious', author: 'V. E. Schwab', duration: 623, asin: 'X', language: 'German' })).caps).to.not.include('language')
+      expect(scoreCandidate({ ...vicious, language: 'english (us)' }, candidate({ title: 'Vicious', author: 'V. E. Schwab', duration: 623, asin: 'X', language: 'German' })).caps).to.not.include('language')
+    })
+
+    it('languageName, expectedLanguage and storesForLanguage', () => {
+      expect(['eng', 'en', 'English', 'en-US', 'en_GB'].map(languageName)).to.deep.equal(['english', 'english', 'english', 'english', 'english'])
+      expect(languageName('Deutsch')).to.equal('german')
+      expect(languageName('')).to.equal(null)
+      expect(expectedLanguage({ language: 'german' }, 'us')).to.equal('german')
+      expect(expectedLanguage({ language: null }, 'us')).to.equal('english')
+      expect(expectedLanguage({ language: 'klingon' }, 'de')).to.equal('german')
+      expect(expectedLanguage({ language: null }, null)).to.equal(null)
+      expect(storesForLanguage('English')).to.deep.equal(['us', 'uk', 'ca', 'au', 'in'])
+      expect(storesForLanguage('german')).to.deep.equal(['de'])
+      expect(storesForLanguage('dutch')).to.deep.equal([])
+      expect(storesForLanguage(null)).to.deep.equal([])
+    })
+
+    it("otherEditionOf: the closest edition, with whether its narrator is the audio's", () => {
+      expect(otherEditionOf(pretty, scoreCandidate(pretty, prettyUs))).to.deep.equal({ asin: 'B0DT4ZPZYG', title: 'Pretty Girls', narrator: 'Kathleen Early', runtimeMin: 1086, audioMin: 1200.3, diffPct: 9.5, sameNarrator: 'same' })
+      // Station Eleven: the audio is read by Jack Hawkins, Audible US only has Kirsten Potter's
+      const station = item({ title: 'Station Eleven', authors: ['Emily St John Mandel'], narrators: ['Jack Hawkins'], durationSec: 609 * 60 })
+      const potter = scoreCandidate(station, candidate({ title: 'Station Eleven (Television Tie-In)', subtitle: null, author: 'Emily St. John Mandel', narrator: 'Kirsten Potter', duration: 640, series: null, asin: 'B00M27L7TC' }))
+      expect(isSameBookOtherRuntime(potter)).to.equal(true)
+      expect(otherEditionOf(station, potter).sameNarrator).to.equal('other')
+      // Caliban's War: no narrator in the tags
+      const caliban = item({ title: "Caliban's war", authors: ['James S.A. Corey'], narrators: [], durationSec: 1191 * 60 })
+      const mays = scoreCandidate(caliban, candidate({ title: "Caliban's War", subtitle: null, author: 'James S. A. Corey', narrator: 'Jefferson Mays', duration: 1260, series: null, asin: 'B075DK95GS' }))
+      expect(isSameBookOtherRuntime(mays)).to.equal(true)
+      expect(otherEditionOf(caliban, mays).sameNarrator).to.equal('unknown')
+    })
+
+    it('a measured chapter runtime in place of a placeholder catalogue runtime (Invisible Women 720 -> 564.77 min)', () => {
+      const women = item({ title: 'Invisible Women Data Bias in a World Designed for Men', authors: ['Caroline Criado Perez'], narrators: [], durationSec: 564.2 * 60 })
+      const base = { title: 'Invisible Women', subtitle: 'Data Bias in a World Designed for Men', author: 'Caroline Criado Perez', narrator: 'Caroline Criado Perez', series: null, asin: 'B0HMZW737P' }
+      const catalogue = scoreCandidate(women, candidate({ ...base, duration: 720 }))
+      expect(catalogue.confidence).to.equal(70)
+      expect(isSameBookOtherRuntime(catalogue)).to.equal(true)
+      const measured = scoreCandidate(women, candidate({ ...base, duration: 564.77, catalogDuration: 720 }))
+      expect(measured.confidence).to.be.at.least(95)
+      expect(measured).to.include({ durationMin: 564.77, catalogDurationMin: 720 })
+      expect(isSameBookOtherRuntime(measured)).to.equal(false)
+    })
+  })
+

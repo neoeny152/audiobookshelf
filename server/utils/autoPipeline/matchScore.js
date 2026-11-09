@@ -29,7 +29,9 @@ const CAPS = Object.freeze({
   /** the same series with another book number: another book of the series */
   SERIES: { cap: 60, why: 'series' },
   /** a book number in the item title that the candidate does not have ("Series 02" vs book 1 of the series) */
-  NUMBER: { cap: 70, why: 'number' }
+  NUMBER: { cap: 70, why: 'number' },
+  /** a translation: the item's language tag names another language than the candidate's */
+  LANGUAGE: { cap: 60, why: 'language' }
 })
 
 /**
@@ -40,6 +42,7 @@ const CAPS = Object.freeze({
  * @property {string[]} narrators
  * @property {number|null} durationSec
  * @property {{name: string, sequence: string|null}[]} series
+ * @property {string|null} [language] - languageName of the book's language tag
  */
 
 /**
@@ -56,7 +59,8 @@ function itemForScoring(libraryItem) {
     authors: (media.authors || []).map((a) => a.name).filter(Boolean),
     narrators: (media.narrators || []).filter(Boolean),
     durationSec: Number.isFinite(media.duration) && media.duration > 0 ? media.duration + getTotalDrift(media.includedAudioFiles).drift : null,
-    series: (media.series || []).map((s) => ({ name: s.name, sequence: s.bookSeries?.sequence ?? null }))
+    series: (media.series || []).map((s) => ({ name: s.name, sequence: s.bookSeries?.sequence ?? null })),
+    language: languageName(media.language)
   }
 }
 
@@ -250,6 +254,8 @@ function scoreCandidate(item, candidate) {
   if ((author !== null) + (duration !== null) < 2) cap(CAPS.EVIDENCE)
   if (series === 0) cap(CAPS.SERIES)
   if (numberConflict(item, candidate)) cap(CAPS.NUMBER)
+  const language = languageName(candidate.language)
+  if (differentLanguages(item.language, language)) cap(CAPS.LANGUAGE)
 
   return {
     asin: typeof candidate.asin === 'string' && candidate.asin ? candidate.asin : null,
@@ -260,7 +266,10 @@ function scoreCandidate(item, candidate) {
     confidence,
     components: Object.fromEntries(Object.entries(components).map(([k, v]) => [k, round2(v)])),
     caps,
-    durationDiffPct: diffPct === null ? null : Math.round(diffPct * 10) / 10
+    durationDiffPct: diffPct === null ? null : Math.round(diffPct * 10) / 10,
+    language,
+    // the Audible catalogue runtime, when the edition's measured chapter runtime replaced it (see isSameBookOtherRuntime)
+    ...(typeof candidate.catalogDuration === 'number' && candidate.catalogDuration > 0 ? { catalogDurationMin: candidate.catalogDuration } : {})
   }
 }
 
@@ -397,6 +406,148 @@ function isOtherBook(score) {
   return score.caps.includes(CAPS.TITLE.why) && (score.caps.includes(CAPS.AUTHOR.why) || score.caps.includes(CAPS.EDITION.why))
 }
 
+//
+// Fork: the same book with another runtime (another edition, or a catalogue runtime that is not the audio's)
+//
+
+/** title and author similarity at which a candidate is the item's book whatever its runtime */
+const SAME_BOOK = Object.freeze({ title: 0.95, author: 0.9 })
+/** a narrator similarity from which the candidate is read by the item's narrator(s) */
+const SAME_NARRATOR = 0.9
+
+/** language tags (ISO 639-1/-2, English and native names) -> the language names Audible uses, lower case */
+const LANGUAGE_ALIASES = Object.freeze({
+  english: ['en', 'eng', 'english'],
+  german: ['de', 'deu', 'ger', 'german', 'deutsch'],
+  french: ['fr', 'fra', 'fre', 'french', 'français', 'francais'],
+  italian: ['it', 'ita', 'italian', 'italiano'],
+  spanish: ['es', 'spa', 'spanish', 'español', 'espanol'],
+  japanese: ['ja', 'jp', 'jpn', 'japanese']
+})
+const LANGUAGE_BY_TAG = new Map(Object.entries(LANGUAGE_ALIASES).flatMap(([name, tags]) => tags.map((t) => [t, name])))
+/** the language each Audible store sells most, for an item without a language tag */
+const REGION_LANGUAGE = Object.freeze({ us: 'english', uk: 'english', ca: 'english', au: 'english', in: 'english', de: 'german', fr: 'french', it: 'italian', es: 'spanish', jp: 'japanese' })
+
+/**
+ * @param {string|null} value - a language tag ("eng", "en-US", "English")
+ * @returns {string|null} "english", "german", ...; other languages lower case as given; null when there is none
+ */
+function languageName(value) {
+  if (typeof value !== 'string' || !value.trim()) return null
+  const v = value.trim().toLowerCase()
+  return LANGUAGE_BY_TAG.get(v) || LANGUAGE_BY_TAG.get(v.split(/[_-]/)[0]) || v
+}
+
+function isKnownLanguage(name) {
+  return typeof name === 'string' && Object.hasOwn(LANGUAGE_ALIASES, name)
+}
+
+/**
+ * Two language names that are both known (LANGUAGE_ALIASES) and not the same. A tag this file does not know ("English
+ * (US)", "Englisch") never makes a candidate a translation.
+ *
+ * @param {string|null} a - languageName
+ * @param {string|null} b - languageName
+ * @returns {boolean}
+ */
+function differentLanguages(a, b) {
+  return isKnownLanguage(a) && isKnownLanguage(b) && a !== b
+}
+
+/**
+ * The language the item's audio is in: its language tag, else the one the library's Audible store sells.
+ *
+ * @param {ScoringItem} item
+ * @param {string|null} region - the library's audnexus region
+ * @returns {string|null}
+ */
+function expectedLanguage(item, region) {
+  return isKnownLanguage(item?.language) ? item.language : REGION_LANGUAGE[region] || null
+}
+
+/**
+ * The item's book (title and author agree, nothing but the runtime capped) held back by its runtime alone: the duration
+ * component is below full. Another edition of the book (another narrator, an abridgement, a re-release with extra
+ * material), another store's edition, or an Audible catalogue runtime that is not the audio's (a pre-release
+ * placeholder). A translation is not an edition: with a `language`, a candidate in another language never is the book.
+ * The search for a fitting edition goes on (the edition's measured chapter runtime, the other stores of its language);
+ * when none fits, the match waits for review as `other-edition`, never as a confident match.
+ *
+ * @param {ReturnType<typeof scoreCandidate>} score
+ * @param {string|null} [language] - expectedLanguage of the item
+ * @returns {boolean}
+ */
+function isSameBookOtherRuntime(score, language = null) {
+  const c = score?.components
+  if (!c) return false
+  if (differentLanguages(language, score.language)) return false
+  return (
+    c.title !== null &&
+    c.title >= SAME_BOOK.title &&
+    c.author !== null &&
+    c.author >= SAME_BOOK.author &&
+    c.duration !== null &&
+    c.duration < 1 &&
+    (score.caps || []).every((why) => why === CAPS.EDITION.why)
+  )
+}
+
+/**
+ * An edition whose runtime is within the EDITION cap of the audio's (15 %): the audio is the book, read again, with
+ * other front or back matter, or re-released. Further off, the runtime itself says more than "another edition" (an
+ * abridgement, or audio that is missing a large part: Nemesis Games 471 of 1087 min), so the review keeps the plain
+ * low-confidence reason.
+ *
+ * @param {ReturnType<typeof scoreCandidate>} score - a candidate for which isSameBookOtherRuntime holds
+ * @returns {boolean}
+ */
+function isCloseEdition(score) {
+  return typeof score?.durationDiffPct === 'number' && score.durationDiffPct <= CAPS.EDITION.overPct
+}
+
+/**
+ * Audible stores that sell the editions of a language. The same English audiobook is often a separate product in each
+ * store, and a store can carry an edition the others do not (a UK recording, the original release of a book the US
+ * store only sells re-released). Languages not listed: no other store is searched.
+ */
+const STORES_BY_LANGUAGE = Object.freeze({
+  english: Object.freeze(['us', 'uk', 'ca', 'au', 'in']),
+  german: Object.freeze(['de']),
+  french: Object.freeze(['fr', 'ca']),
+  italian: Object.freeze(['it']),
+  spanish: Object.freeze(['es']),
+  japanese: Object.freeze(['jp'])
+})
+
+/**
+ * @param {string|null} language - the candidate's language ("English", "english")
+ * @returns {string[]} audnexus regions
+ */
+function storesForLanguage(language) {
+  const name = languageName(language)
+  return name ? [...(STORES_BY_LANGUAGE[name] || [])] : []
+}
+
+/**
+ * What the review says about the closest edition of the book when none fits the audio.
+ *
+ * @param {ScoringItem} item
+ * @param {ReturnType<typeof scoreCandidate>} score - a candidate for which isSameBookOtherRuntime holds
+ * @returns {{asin: string|null, title: string, narrator: string|null, runtimeMin: number|null, audioMin: number|null, diffPct: number|null, sameNarrator: 'same'|'other'|'unknown'}}
+ */
+function otherEditionOf(item, score) {
+  const n = score.components.narrator
+  return {
+    asin: score.asin,
+    title: score.title,
+    narrator: score.narrator,
+    runtimeMin: score.durationMin,
+    audioMin: item.durationSec ? Math.round((item.durationSec / 60) * 10) / 10 : null,
+    diffPct: score.durationDiffPct,
+    sameNarrator: n === null || n === undefined ? 'unknown' : n >= SAME_NARRATOR ? 'same' : 'other'
+  }
+}
+
 module.exports = {
   WEIGHTS,
   CAPS,
@@ -412,5 +563,15 @@ module.exports = {
   fileRegionOf,
   isBlurbSubtitle,
   searchTitleFor,
-  isOtherBook
+  isOtherBook,
+  SAME_BOOK,
+  SAME_NARRATOR,
+  STORES_BY_LANGUAGE,
+  REGION_LANGUAGE,
+  languageName,
+  expectedLanguage,
+  isSameBookOtherRuntime,
+  isCloseEdition,
+  storesForLanguage,
+  otherEditionOf
 }
