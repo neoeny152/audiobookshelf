@@ -62,7 +62,8 @@ describe('chapterLocate', () => {
 
     it('searches heading titles and named titles, not front matter or a bare heading word', () => {
       expect(searchKey('Chapter 12')).to.deep.equal({ key: ['chapter', '12'], exactFirst: true })
-      expect(searchKey('Prologue')).to.deep.equal({ key: ['prologue'], exactFirst: true })
+      expect(searchKey('Prologue')).to.deep.equal({ key: ['prologue'], exactFirst: true, garbledHeadings: true })
+      expect(searchKey('Interlude Quasar')).to.deep.equal({ key: ['interlude', 'quasar'], exactFirst: true, garbledHeadings: true })
       expect(searchKey('The House of Mars')).to.deep.equal({ key: ['house', 'mars'], exactFirst: false })
       expect(searchKey('Dedication')).to.equal(null)
       expect(searchKey('Opening Credits')).to.equal(null)
@@ -947,6 +948,82 @@ describe('chapterLocate', () => {
       const { verdicts } = await createLocator({ titles: ['Opening Credits', 'End Credits'], client: fakeClient(line(5000, 'She closed the door. That was the last time I saw him. I never went back.')) }).verify({ proposals: Object.freeze([proposal(1, 5004)]), timeline: bookTimeline, signal: null })
       expect(verdicts[0]).to.not.have.property('start')
       expect(verdicts[0].speech).to.not.have.property('credits')
+    })
+  })
+
+  describe('a named heading Whisper wrote one letter off ("Prolong." for "Prologue.")', () => {
+    // This Inevitable Ruin (Dungeon Crawler Carl 7), Prologue: base.en transcript of the first window (526.5-565.7 s);
+    // the narrator reads "Prologue." after a 4.5 s pause (546.5-551.0 s), Whisper writes "Prolong."
+    const ruinWords = [
+      [536.82, 536.9, 'The'],
+      [536.9, 537.06, 'kid'],
+      [537.06, 537.36, 'deserved'],
+      [537.36, 537.64, 'it.'],
+      [539.38, 539.9, 'I'],
+      [539.9, 540, 'think'],
+      [540, 540.16, 'we'],
+      [540.16, 540.32, 'all'],
+      [540.32, 540.54, 'are,'],
+      [540.66, 540.78, 'kiddo.'],
+      [541.52, 542.04, "It's"],
+      [542.04, 542.14, 'the'],
+      [542.14, 542.32, 'first'],
+      [542.32, 542.7, 'time'],
+      [542.7, 542.82, 'in'],
+      [542.82, 542.98, 'my'],
+      [542.98, 543.28, 'life'],
+      [543.28, 543.56, "I'm"],
+      [543.56, 543.82, 'glad'],
+      [543.82, 544.1, 'we'],
+      [544.1, 544.34, 'live'],
+      [544.34, 544.66, 'so'],
+      [544.66, 545.18, 'far'],
+      [545.18, 545.44, 'out'],
+      [545.44, 545.54, 'in'],
+      [545.54, 545.64, 'the'],
+      [545.64, 545.86, 'middle'],
+      [545.86, 545.96, 'of'],
+      [545.96, 546.24, 'nowhere.'],
+      [550.84, 551.36, 'Prolong.'],
+      [553.78, 554.3, 'Christmas'],
+      [554.3, 554.76, 'morning.'],
+      [556.5, 556.78, 'Polly'],
+      [556.78, 557.24, 'took'],
+      [557.24, 557.48, 'another'],
+      [557.48, 557.78, 'long'],
+      [557.78, 558.18, 'drink'],
+      [558.18, 558.4, 'of'],
+      [558.4, 558.82, 'coffee.']
+    ]
+    const ruinTitles = ['Opening Credits', 'Epigraph', 'Prologue']
+    const at = (start) => Object.freeze([Object.freeze({ index: 2, originalStart: start, proposedStart: start, reason: 'inside-pause', confidence: 'high', pause: null })])
+
+    it('finds the heading in the first window and hears it there (no EARLY, no low confidence)', async () => {
+      const client = fakeClient(ruinWords)
+      const { verdicts } = await createLocator({ titles: ruinTitles, client, cacheKey: 'ruin-1' }).verify({ proposals: at(546.551), timeline, signal: null })
+      expect(verdicts[0]).to.include({ index: 2, headingAt: 550.84 })
+      expect(verdicts[0].start).to.be.closeTo(550.59, 1e-9)
+      expect(verdicts[0].speech).to.include({ heading: true, early: false, late: false, heard: 'Prologue', located: true })
+      expect(verdicts[0]).to.not.have.property('confidence')
+      expect(verdicts[0]).to.not.have.property('predicted')
+      // no 2 and 6 minute searches
+      expect(client.transcribe.callCount).to.equal(1)
+    })
+
+    it('does not take "prolong" running on into prose for the heading', async () => {
+      const prose = ruinWords.map((w) => (w[2] === 'Prolong.' ? [w[0], w[1], 'prolong'] : w))
+      prose.splice(prose.findIndex((w) => w[2] === 'prolong') + 1, 0, [551.36, 551.5, 'it.'])
+      const client = fakeClient(prose)
+      const { verdicts } = await createLocator({ titles: ruinTitles, client, cacheKey: 'ruin-2' }).verify({ proposals: at(546.551), timeline, signal: null })
+      expect(verdicts[0]).to.not.have.property('headingAt')
+      expect(verdicts[0].speech).to.include({ heading: false })
+    })
+
+    it('does not hear a chapter heading in a garbled named one', () => {
+      expect(findHeadings(timedTokens(ruinWords, { garbledHeadings: true }), searchKey('Chapter 1'))).to.deep.equal([])
+      // without the option (a title that is not a named heading), the word is what Whisper wrote
+      expect(timedTokens([[1, 1.5, 'Prolong.']]).map((t) => t.tok)).to.deep.equal(['prolong'])
+      expect(timedTokens([[1, 1.5, 'Prolong.']], { garbledHeadings: true }).map((t) => t.tok)).to.deep.equal(['prologue'])
     })
   })
 })

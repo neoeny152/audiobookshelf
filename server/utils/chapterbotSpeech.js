@@ -88,6 +88,28 @@ const HEARD_MAX_LEAD_WORDS = 5
 /** heard: spoken headings that need a number after them, and ones that stand alone */
 const HEARD_NUMBERED = Object.freeze({ chapter: 'Chapter', part: 'Part' })
 const HEARD_NAMED = Object.freeze({ prologue: 'Prologue', prolog: 'Prologue', epilogue: 'Epilogue', epilog: 'Epilogue', interlude: 'Interlude' })
+/** A named heading word one letter off (GARBLED_NAMED_MIN_LENGTH letters or more, its first GARBLED_NAMED_PREFIX the same) */
+const GARBLED_NAMED_MIN_LENGTH = 6
+const GARBLED_NAMED_PREFIX = 4
+
+/**
+ * The named heading word ("prologue", "epilogue", "interlude") a transcript word is one letter off from, or null.
+ * Whisper writes a "Prologue." read on its own as "Prolong." (This Inevitable Ruin: base.en heard the narrator's
+ * "Prologue." as "Prolong." in three of four clips around the start). Callers only take it for a word said as a
+ * clause of its own (clause punctuation right after it): "prolong" in prose runs on into its object ("to prolong the
+ * agony"), and no other word is one letter off these spellings.
+ *
+ * @param {string} w - lower case transcript word
+ * @returns {string|null} the heading word as tokens spells it ("prologue")
+ */
+function garbledNamedHeading(w) {
+  if (!w || w.length < GARBLED_NAMED_MIN_LENGTH || w in HEARD_NAMED || !/^[a-z]+$/.test(w)) return null
+  for (const spelling of Object.keys(HEARD_NAMED)) {
+    if (w.slice(0, GARBLED_NAMED_PREFIX) !== spelling.slice(0, GARBLED_NAMED_PREFIX)) continue
+    if (editDistance(w, spelling) === 1) return HEARD_NAMED[spelling].toLowerCase()
+  }
+  return null
+}
 /** A well-formed roman numeral from 1 to 399, so words like "civil" or "mix" are not read as numbers */
 const ROMAN_RE = /^(?=[ivxlc])c{0,3}(xc|xl|l?x{0,3})(ix|iv|v?i{0,3})$/
 
@@ -271,11 +293,15 @@ function largeNumberAt(arr, last, n) {
  * range read out ("1981 to 1982" -> "1981", "1982") normalised. Numbers read with "hundred" or "thousand" are one number
  * ("One Hundred Years" -> "100", "two thousand twelve" -> "2012"), a thousands separator is part of the number
  * ("2,817" -> "2817"), and a roman numeral right after a number is a word ("Chapter 9 - Liv" -> "chapter", "9", "liv").
+ * With `garbledHeadings`, a named heading word Whisper wrote one letter off and said as a clause of its own
+ * ("Prolong.") is that heading word (garbledNamedHeading): only where a heading is listened for, so a title or prose
+ * word is never respelled.
  *
  * @param {string} s
+ * @param {{garbledHeadings?: boolean}} [opts]
  * @returns {string[]}
  */
-function tokens(s) {
+function tokens(s, { garbledHeadings = false } = {}) {
   const arr = rawWords(s)
   const at = (k) => (arr[k] ? arr[k].w : undefined)
   const isNum = (x) => x !== undefined && (/^\d/.test(x) || x in NUMBER_WORDS || x in ORDINAL_WORDS)
@@ -315,8 +341,10 @@ function tokens(s) {
     } else {
       const m = w.match(/^0*(\d+)(st|nd|rd|th)?$/)
       const month = w in MONTH_ABBREVIATIONS && (isNum(at(i + 1)) || isNum(at(i - 1))) ? MONTH_ABBREVIATIONS[w] : null
+      // a named heading word Whisper wrote one letter off, said as a clause of its own (garbledNamedHeading)
+      const garbled = garbledHeadings && !m && !month && arr[i].stop ? garbledNamedHeading(w) : null
       if (m && m[2]) out.push(ordinal(Number(m[1]), i, i))
-      else out.push(m ? m[1] || '0' : month || CANONICAL_WORDS[w] || w)
+      else out.push(m ? m[1] || '0' : month || CANONICAL_WORDS[w] || garbled || w)
     }
   }
   // a range read out: "1981 to 1982"
@@ -325,10 +353,11 @@ function tokens(s) {
 
 /**
  * The words of a transcript for heardHeading: lower case (apostrophes dropped, anything else non-alphanumeric splits
- * words), each with whether clause punctuation (or the end of the text) follows it and whether it was capitalised.
+ * words), each with whether clause punctuation (or the end of the text) follows it (`punct`: punctuation itself) and
+ * whether it was capitalised.
  *
  * @param {string} text
- * @returns {{w: string, stop: boolean, cap: boolean}[]}
+ * @returns {{w: string, stop: boolean, punct: boolean, cap: boolean}[]}
  */
 function headingWords(text) {
   const s = plainLetters(text).replace(/[’']/g, '')
@@ -338,7 +367,8 @@ function headingWords(text) {
   while ((m = re.exec(s))) found.push({ raw: m[0], start: m.index, end: m.index + m[0].length })
   return found.map((f, k) => {
     const sep = s.slice(f.end, k + 1 < found.length ? found[k + 1].start : s.length)
-    return { w: f.raw.toLowerCase(), stop: k + 1 === found.length || /[.,;:!?…—–]/.test(sep), cap: /^[A-Z]/.test(f.raw), raw: f.raw, sep }
+    const punct = /[.,;:!?…—–]/.test(sep)
+    return { w: f.raw.toLowerCase(), stop: k + 1 === found.length || punct, punct, cap: /^[A-Z]/.test(f.raw), raw: f.raw, sep }
   })
 }
 
@@ -461,11 +491,12 @@ const DECIMAL_START_RE = /^[\s"“]*\d+[.,]\d/
  * the previous chapter's closing line ("End of chapter two. Chapter three." -> "Chapter 3").
  *
  * @param {string} after - transcript of the clip after the start
- * @param {{bare?: boolean, lead?: number}} [opts] - bare: false ignores a number read out alone; lead: the heading word
- *   has to be one of this many first words (1: the clip opens with the heading)
+ * @param {{bare?: boolean, lead?: number, garbled?: boolean}} [opts] - bare: false ignores a number read out alone; lead: the
+ *   heading word has to be one of this many first words (1: the clip opens with the heading); garbled: false ignores a
+ *   named heading word one letter off ("Prolong." for "Prologue.", garbledNamedHeading)
  * @returns {string|null}
  */
-function heardHeading(after, { bare = true, lead = HEARD_MAX_LEAD_WORDS } = {}) {
+function heardHeading(after, { bare = true, lead = HEARD_MAX_LEAD_WORDS, garbled: allowGarbled = true } = {}) {
   const arr = headingWords(after)
   // a sentence of its own: "One." / "84:" / the whole clip; "Seven, she said" is speech
   const bareHeard = bare && /^[\s"“]*[A-Za-z0-9][A-Za-z0-9 \-–']*?(?:[.:!?]|\s*$)/.test(String(after || '')) && !DECIMAL_START_RE.test(String(after || '')) ? bareNumberHeading(arr) : null
@@ -475,6 +506,9 @@ function heardHeading(after, { bare = true, lead = HEARD_MAX_LEAD_WORDS } = {}) 
     const w = arr[i].w
     if (i > 0 && (HEARD_CLOSING.has(arr[i - 1].w) || HEARD_REFERENCE.has(arr[i - 1].w))) continue
     if (w in HEARD_NAMED) return HEARD_NAMED[w]
+    // "Prolong." for "Prologue.": one letter off, said as a clause of its own (garbledNamedHeading)
+    const garbled = allowGarbled && arr[i].punct ? garbledNamedHeading(w) : null
+    if (garbled) return HEARD_NAMED[garbled]
     if (w in HEARD_NUMBERED) {
       const n = spokenNumberAt(arr, i + 1)
       if (n) return `${HEARD_NUMBERED[w]} ${n}`
@@ -1406,9 +1440,13 @@ function assess(title, before, after, { atEnd = false, prevTitle = null, withPar
   // heading words of this chapter, e.g. "chapter 12", "interlude quasar", "prologue" (a list index like "3. " is not read out)
   const allTitleTok = titleTokens(title)
   const tt = allTitleTok.slice(0, 2)
-  const tailTok = tokens(unglueNumbers(tail))
-  const headTok = tokens(unglueNumbers(head3))
-  const afterTok = tokens(unglueNumbers(aw.slice(0, 25).join(' ')))
+  // a named heading word one letter off ("Prolong." for "Prologue.") is listened for as that heading word, unless the
+  // title itself has that word ("Prolong the Night")
+  const allowGarbled = !rawWords(title).some((x) => garbledNamedHeading(x.w))
+  const garbledHeadings = { garbledHeadings: allowGarbled }
+  const tailTok = tokens(unglueNumbers(tail), garbledHeadings)
+  const headTok = tokens(unglueNumbers(head3), garbledHeadings)
+  const afterTok = tokens(unglueNumbers(aw.slice(0, 25).join(' ')), garbledHeadings)
 
   // the transcript words before the heading (a short lead-in like "Heat 2 of 7." is part of the heading)
   // the heading word itself ("chapter", "part") is matched exactly; only the words after it are spelling tolerant
@@ -1472,7 +1510,7 @@ function assess(title, before, after, { atEnd = false, prevTitle = null, withPar
   const closing = atEnd && (bookClosingAtStart(after) || (!isHeadingTitle && storyEndedBefore(before)))
   const expected = isHeadingExpected(title) && !(CREDITS_SPEECH_RE.test(`${after} `) && !headingOrNumber) && !closing
   // a number alone at a front or back matter start is more likely "To my..." heard as "2." than a chapter number
-  let heard = late || early ? null : heardHeading(after, { bare: expected })
+  let heard = late || early ? null : heardHeading(after, { bare: expected, garbled: allowGarbled })
 
   // a part heading the start opens with, when the chapter is not the part itself: the part and its first chapter share
   // this start ("Part 1. 1. Millie." at "Chapter 1"); the chapter's heading may follow it, and what is heard is then the
@@ -1788,6 +1826,81 @@ function textAfterAnchor(context, before) {
   return null
 }
 
+/** Words of the next start's after clip that have to be found in a short section's after clip (sectionSpeech) */
+const SECTION_ANCHOR_WORDS = 3
+/**
+ * A section shorter than this can have the next start inside its after clip: the plain check listens AFTER_SEC after a
+ * start, the heading recheck RECHECK_CLIP_SEC (12 s) from a little before it
+ */
+const SECTION_CLIP_SEC = 12
+
+/**
+ * The speech of a section shorter than its after clip, cut to the section itself. A ten second clip after a four second
+ * Dedication ("for you.") runs on into the next chapter, so it hears that chapter's heading ("for you. Chapter 1 You
+ * are about to begin..."), and the start looked like one whose heading is wrong ('heard-other-heading'), although the
+ * heading belongs to the next start. Where the next start begins inside the clip, hears that same heading itself (not
+ * LATE or EARLY), and the words its own after clip opens
+ * with (SECTION_ANCHOR_WORDS of them, exact) are found in this clip after at least one word, the part before them is the
+ * section's own speech, and the start is assessed again on that. Only adopted when it changes the verdict this
+ * way: a heading heard that is not the title's (heading false) is not heard in the section's own speech, with LATE,
+ * EARLY and expected as they were. A start whose own heading is missing stays 'heading-not-heard'; nothing else changes.
+ *
+ * @param {{index: number, start: number, title: string, speech: Object|null}[]} rows - every chapter of the book, by index
+ * @returns {Map<number, Object>} index -> the cut speech (with `afterClip`: the whole clip's text, `sectionCut`: words kept)
+ */
+function sectionSpeech(rows) {
+  const out = new Map()
+  const norm = (w) =>
+    w
+      .toLowerCase()
+      .replace(/[’']/g, '')
+      .replace(/[^a-z0-9]+/g, '')
+  const sorted = [...(rows || [])].filter((r) => r && Number.isFinite(r.start)).sort((a, b) => a.start - b.start)
+  for (let k = 0; k + 1 < sorted.length; k++) {
+    const row = sorted[k]
+    const next = sorted[k + 1]
+    const s = row.speech
+    const ns = next.speech
+    // the heading has to be the one the next start hears itself, right at its start
+    if (!s || !ns || !s.heard || s.heading === true || s.late || s.early || ns.late || ns.early || ns.heard !== s.heard) continue
+    const gap = next.start - row.start
+    if (!(gap > 0 && gap < SECTION_CLIP_SEC)) continue
+    const anchor = words(ns.after || '')
+      .map(norm)
+      .filter(Boolean)
+      .slice(0, SECTION_ANCHOR_WORDS)
+    if (anchor.length < SECTION_ANCHOR_WORDS) continue
+    const raw = words(s.after || '')
+    const n = raw.map(norm)
+    let cut = -1
+    for (let j = 1; j < n.length && cut < 0; j++) {
+      if (!n[j]) continue
+      // the anchor's words in a row, words that normalise to nothing (a lone dash) skipped
+      let p = j
+      let m = 0
+      while (p < n.length && m < anchor.length) {
+        if (!n[p]) {
+          p++
+          continue
+        }
+        if (n[p] !== anchor[m]) break
+        p++
+        m++
+      }
+      if (m === anchor.length) cut = j
+    }
+    if (cut < 1) continue
+    const own = raw.slice(0, cut).join(' ')
+    if (!own.trim()) continue
+    const again = assessSpeech(row.title, s.before, own)
+    if (again.heard === s.heard || again.late !== !!s.late || again.early !== !!s.early || again.expected !== s.expected) continue
+    const cutSpeech = { ...s, ...again, afterClip: String(s.after || '').slice(0, MAX_TEXT), sectionCut: cut }
+    if (!again.credits) delete cutSpeech.credits
+    out.set(row.index, cutSpeech)
+  }
+  return out
+}
+
 /**
  * Snap verifier backed by the chapterbot sidecar (see chapterSnapRunner's verifier seam).
  *
@@ -1889,6 +2002,7 @@ module.exports = {
   storyEndedBefore,
   atListEnd,
   heardHeading,
+  garbledNamedHeading,
   closingWordsAtStart,
   creditsAtStart,
   leadingPartHeading,
@@ -1899,5 +2013,6 @@ module.exports = {
   assessLabelSpeech,
   speechAssessor,
   textAfterAnchor,
+  sectionSpeech,
   createVerifier
 }

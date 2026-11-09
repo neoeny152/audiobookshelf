@@ -978,14 +978,25 @@ describe('chapterbotSpeech', () => {
         ['Chapter Eleven', "Part 2. Everything that's worth having is some trouble. L.M. Montgomery. Anne of Avonlea."],
         // a number in the words after the part heading is no part name
         ['Chapter 25', 'Part 2. 20. 25. Consensual non-consent is not uncommon'],
-        // "Chapter" is never a part name in front of a bare number ("Chapter 9 Live" is not "Chapter 9 - Liv")
-        ['Chapter 9 - Liv', 'Part 2. Chapter 9 Live Anudge Brandon in the ribs'],
+        // "Chapter" is never a part name in front of a bare number ("Chapter 12. 9." is not "Chapter 9")
+        ['Chapter 9', 'Part 2. Chapter 12. 9. Liv. A nudge'],
         // a number in the prose behind a part name
         ['Chapter 3', 'Part 2. The long road. 3 days later we left.'],
         // the part heading has to open the clip
         ['Chapter 46', 'and then. Part 2. 46. Wendy.']
       ]
       for (const [title, after] of notHeard) expect(assessSpeech(title, 'x y z', after).heading, `${title} | ${after}`).to.equal(false)
+    })
+
+    it('hears behind a part heading what the plain clip hears ("Chapter 9 Live" is "Chapter 9 - Liv" since the name spelling rules)', () => {
+      for (const [title, after] of [
+        ['Chapter 9 - Liv', 'Chapter 9 Live Anudge Brandon in the ribs'],
+        ['Chapter 9 - Liv', 'Chapter 8 Live Anudge Brandon in the ribs'],
+        ['Chapter 46', '46. Wendy.'],
+        ['Chapter 45', '46. Wendy.']
+      ]) {
+        expect(assessSpeech(title, 'x y z', `Part 2. ${after}`).heading, `${title} | Part 2. ${after}`).to.equal(assessSpeech(title, 'x y z', after).heading)
+      }
     })
 
     it('leaves a part title and its own heading to the plain rules', () => {
@@ -1089,7 +1100,7 @@ describe('chapterbotSpeech', () => {
       expect(bookClosingAtStart('The rain fell. This has been a Macmillan Audio production.')).to.equal(false)
     })
 
-    it("storyEndedBefore: the before clip's last sentence is \"The end.\"", () => {
+    it('storyEndedBefore: the before clip\'s last sentence is "The end."', () => {
       expect(storyEndedBefore('The End.')).to.equal(true)
       expect(storyEndedBefore('She smiled. The end.')).to.equal(true)
       expect(storyEndedBefore('The end. And then she left.')).to.equal(false)
@@ -1135,6 +1146,53 @@ describe('chapterbotSpeech', () => {
         [2, true],
         [3, false]
       ])
+    })
+  })
+
+  describe('a named heading word Whisper wrote one letter off (garbledNamedHeading)', () => {
+    const { garbledNamedHeading } = chapterbotSpeech
+    const ruinBefore = "my life I'm glad we live so far out in the middle of nowhere."
+
+    it('reads "Prolong." as "Prologue." (This Inevitable Ruin, base.en clips at the start)', () => {
+      for (const after of ['Prolong. Christmas morning.', 'Prolong. Christmas morning. Polly took another long drink of coffee.']) {
+        expect(assessSpeech('Prologue', ruinBefore, after)).to.include({ heading: true, early: false, late: false, heard: 'Prologue' })
+      }
+      expect(heardHeading('Prolong. Christmas morning.')).to.equal('Prologue')
+    })
+
+    it('hears the stored locator clip with the GPU transcript\'s filler before the second "Prolog." as heard at the start, not EARLY', () => {
+      // the stored verdict of run uh2 (heading-located, flagged confidence-low + early + heading-not-heard)
+      const after = "I'm Prolong. glad we all have a good time. Prolog. Christmas morning. Polly Holly took another long drink of coffee."
+      expect(assessSpeech('Prologue', ruinBefore, after)).to.include({ heading: true, early: false, late: false, heard: 'Prologue' })
+    })
+
+    it('words one letter off the named heading words, and nothing else', () => {
+      expect(garbledNamedHeading('prolong')).to.equal('prologue')
+      expect(garbledNamedHeading('epiloque')).to.equal('epilogue')
+      expect(garbledNamedHeading('interludes')).to.equal('interlude')
+      for (const w of ['prologue', 'prolog', 'epilogue', 'interlude', 'prolonged', 'prolonging', 'prologues2', 'interlope', 'epileptic', 'chapter', 'charter', 'party', 'pro', 'prolo']) {
+        expect(garbledNamedHeading(w), w).to.equal(null)
+      }
+    })
+
+    it('only where the word is a clause of its own, and only where a heading is listened for', () => {
+      // prose: "prolong" runs on into its object
+      expect(assessSpeech('Prologue', ruinBefore, 'Prolong the agony as long as you can, he said.')).to.include({ heading: false, heard: null })
+      expect(heardHeading('Prolong the agony as long as you can.')).to.equal(null)
+      // a clause that ends the clip without punctuation is not enough
+      expect(heardHeading('We had to prolong')).to.equal(null)
+      // tokens leave the word alone unless asked
+      expect(tokens('Prolong. Christmas')).to.deep.equal(['prolong', 'christmas'])
+      expect(tokens('Prolong. Christmas', { garbledHeadings: true })).to.deep.equal(['prologue', 'christmas'])
+      // not a chapter heading
+      expect(assessSpeech('Chapter 1', ruinBefore, 'Prolong. Christmas morning.')).to.include({ heading: false })
+      // a title that has the word itself is matched as written
+      expect(assessSpeech('Prolong the Night', 'the end.', 'Prolong, the night. She ran.')).to.include({ heading: true, heard: null })
+      expect(heardHeading('Prolong, the night.', { garbled: false })).to.equal(null)
+    })
+
+    it('a garbled heading word late in the before clip is LATE, as the real word is', () => {
+      expect(assessSpeech('Prologue', 'middle of nowhere. Prolong.', 'Christmas morning. Polly took another long drink')).to.include({ heading: false, late: true })
     })
   })
 
@@ -1551,6 +1609,69 @@ describe('chapterbotSpeech', () => {
       expect(client.verify.called).to.equal(false)
       expect(verdicts).to.deep.equal([])
       expect(warnings[0]).to.include('outside the configured chapterbot path map')
+    })
+  })
+
+  describe('a section shorter than its after clip (sectionSpeech)', () => {
+    // real clips from the library sweep: each start's verdict as assessSpeech gave it
+    const row = (index, start, title, before, after) => ({ index, start, title, speech: assessSpeech(title, before, after) })
+    const margo = () => [
+      { index: 0, start: 0, title: 'Opening Credits', speech: null },
+      row(1, 40.634, 'Dedication', '', 'for you. Chapter 1 You are about to begin listening to a new book.'),
+      row(2, 44.929, 'Chapter One', 'For you.', 'Chapter 1 You are about to begin listening to a new book and to be honest you are a little tense the beginning of a novel'),
+      row(3, 1701.185, 'Chapter Two', 'dream, the dark frozen ice of reality splintering around us.', 'Chapter 2 Mark had two kids a four-year-old named Lizzie and a seven-year-old named Max But he hardly ever')
+    ]
+
+    it("cuts a four second Dedication at the next chapter's speech (Margo's Got Money Troubles)", () => {
+      const rows = margo()
+      expect(rows[1].speech).to.include({ heard: 'Chapter 1', heading: false, expected: false })
+      const cut = chapterbotSpeech.sectionSpeech(rows)
+      expect([...cut.keys()]).to.deep.equal([1])
+      expect(cut.get(1)).to.include({ after: 'for you.', heard: null, heading: false, expected: false, late: false, early: false, sectionCut: 2 })
+      expect(cut.get(1).afterClip).to.equal('for you. Chapter 1 You are about to begin listening to a new book.')
+    })
+
+    it("cuts a Dedication before a part heading too (The Goldfinch: 'For mother, for Claude. Part 1.')", () => {
+      const cut = chapterbotSpeech.sectionSpeech([row(1, 20, 'Dedication', 'Written by Donna Tartt. Read by David Pitou.', 'For mother, for Claude. Part 1. The Absurd.'), row(2, 25.93, 'Part I', 'For Mother, for Claude.', 'Part 1. The Absurd does not liberate. It binds. Albert Camus.')])
+      expect(cut.get(1)).to.include({ after: 'For mother, for Claude.', heard: null })
+    })
+
+    it("keeps a start whose own heading is not in its own speech unconfirmed (The Green Mile 'Part Two' mid-sentence)", () => {
+      const rows = [row(11, 7839.522, 'Part Two', 'Neither of us ever took part in another execution. John Coffey', 'was the last. Chapter 1. The nursing home where I am crossing my last'), row(12, 7845.521, 'Chapter 1', 'execution. John Coffee was the last.', 'Chapter 1 The nursing home where I am crossing my last bunch of teas and dotting my last mess of eyes is called')]
+      const cut = chapterbotSpeech.sectionSpeech(rows)
+      expect(cut.get(11)).to.include({ after: 'was the last.', heard: null, heading: false, expected: true })
+    })
+
+    it('leaves a section as long as its clip, or longer, alone', () => {
+      const rows = margo()
+      rows[2] = { ...rows[2], start: 40.634 + 12 }
+      expect(chapterbotSpeech.sectionSpeech(rows).size).to.equal(0)
+    })
+
+    it('leaves the heading alone when the next start does not hear it itself, or is LATE or EARLY', () => {
+      const other = margo()
+      other[2] = row(2, 44.929, 'Chapter One', 'For you.', 'You are about to begin listening to a new book and to be honest you are a little tense')
+      expect(chapterbotSpeech.sectionSpeech(other).size).to.equal(0)
+      const late = margo()
+      late[2] = { ...late[2], speech: { ...late[2].speech, late: true } }
+      expect(chapterbotSpeech.sectionSpeech(late).size).to.equal(0)
+    })
+
+    it("leaves the heading alone when the next start's opening words are not in the clip", () => {
+      const rows = margo()
+      rows[2] = row(2, 44.929, 'Chapter One', 'For you.', 'Chapter 1 Mark had two kids, a four-year-old named Lizzie')
+      expect(chapterbotSpeech.sectionSpeech(rows).size).to.equal(0)
+    })
+
+    it('leaves a start that hears its own heading, or nothing, alone', () => {
+      const rows = [row(1, 10, 'Chapter 1', 'the end of the dedication.', 'Chapter 1 It was a cold day. Chapter 2 Another'), row(2, 15, 'Chapter 2', 'a cold day.', 'Chapter 2 Another day went by and nobody came')]
+      expect(chapterbotSpeech.sectionSpeech(rows).size).to.equal(0)
+      expect(chapterbotSpeech.sectionSpeech([{ index: 1, start: 10, title: 'Dedication', speech: null }, row(2, 14, 'Chapter 1', 'for you.', 'Chapter 1 It was a cold day')]).size).to.equal(0)
+    })
+
+    it('leaves a clip that is all the next chapter alone (no own words before it)', () => {
+      const rows = [row(1, 40, 'Dedication', 'Opening credits end.', 'Chapter 1 You are about to begin listening to a new book.'), row(2, 41, 'Chapter One', 'Opening credits end.', 'Chapter 1 You are about to begin listening to a new book and to be honest')]
+      expect(chapterbotSpeech.sectionSpeech(rows).size).to.equal(0)
     })
   })
 })

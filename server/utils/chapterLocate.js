@@ -78,15 +78,17 @@ function cachedAnchors(cacheKey, now) {
 
 /**
  * Transcript words -> tokens with times. A word can give several tokens ("1-2" -> "1", "2") or none (punctuation);
- * "twenty" "one" become one "21", as in chapterbotSpeech.tokens.
+ * "twenty" "one" become one "21", as in chapterbotSpeech.tokens. With `garbledHeadings`, a named heading word Whisper
+ * wrote one letter off and said as a clause of its own ("Prolong." for "Prologue.") is that heading word.
  *
  * @param {[number, number, string][]} words
+ * @param {{garbledHeadings?: boolean}} [opts]
  * @returns {{tok: string, start: number, end: number, word: number}[]}
  */
-function timedTokens(words) {
+function timedTokens(words, { garbledHeadings = false } = {}) {
   const out = []
   words.forEach(([start, end, text], word) => {
-    for (const tok of speech.tokens(text))
+    for (const tok of speech.tokens(text, { garbledHeadings }))
       out.push({
         tok,
         start,
@@ -127,7 +129,10 @@ function searchKey(title) {
   if (heading) {
     // "Chapter 12" needs its number; "Prologue" stands alone
     if ((all[0] === 'chapter' || all[0] === 'part') && all.length < 2) return null
-    return { key: all.slice(0, 2), exactFirst: true }
+    // a named heading ("Prologue") is also found where Whisper wrote it one letter off ("Prolong."), as the speech check
+    // hears it (chapterbotSpeech.garbledNamedHeading)
+    const garbled = all[0] !== 'chapter' && all[0] !== 'part' && !speech.tokens(title).some((t) => speech.garbledNamedHeading(t))
+    return { key: all.slice(0, 2), exactFirst: true, ...(garbled ? { garbledHeadings: true } : {}) }
   }
   // a bare number ("One", "12"): read out alone, so it only counts where it stands alone between pauses
   if (all.length === 1 && /^\d+$/.test(all[0])) return { key: all, exactFirst: true, isolated: true }
@@ -457,7 +462,7 @@ function createLocator({ titles, bookTitle = '', skipReasons = new Set(), leadSe
           }
           if (search) {
             const pick = (ws, lo, hi) => {
-              const hits = findHeadings(timedTokens(ws), search).filter((h) => h.start >= lo && h.start <= hi)
+              const hits = findHeadings(timedTokens(ws, { garbledHeadings: !!search.garbledHeadings }), search).filter((h) => h.start >= lo && h.start <= hi)
               hits.sort((a, b) => Math.abs(a.start - center) - Math.abs(b.start - center))
               return hits[0] || null
             }
