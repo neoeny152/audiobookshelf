@@ -435,6 +435,93 @@ describe('AutoPipelineManager', () => {
     })
   })
 
+  describe('items without audio (Full Library: ebook-only-skipped)', () => {
+    /**
+     * A book item as the scanner leaves it: `audio` probed audio files (`exclude` per file), `unreadable` audio files
+     * in the folder that ffprobe could not read (the scanner keeps them in libraryFiles only), `ebook` an EPUB.
+     * Modeled on Another Country / Quidditch Through the Ages (an .epub, cover.jpg and metadata.json, no audio).
+     */
+    async function createBare({ title = 'Another Country', audio = [], unreadable = 0, ebook = true, isMissing = false } = {}) {
+      const dir = Path.join(metadataDir, 'books', title)
+      fs.mkdirSync(dir, { recursive: true })
+      const p = (f) => `${dir.split(Path.sep).join('/')}/${f}`
+      const audioFiles = audio.map((exclude, i) => ({ ...audioFilesFor(dir)[i], exclude }))
+      const files = [...audioFiles.map((af) => af.metadata.filename), ...[...Array(unreadable)].map((_, i) => `broken${i}.mp3`), ...(ebook ? [`${title}.epub`] : []), 'cover.jpg', 'metadata.json']
+      const libraryFiles = files.map((f, i) => ({ ino: `ino-${title}-${i}`, isSupplementary: null, metadata: { filename: f, ext: Path.extname(f), path: p(f), relPath: f, size: 10 } }))
+      const book = await Database.bookModel.create({
+        title,
+        audioFiles,
+        tags: [],
+        narrators: [],
+        genres: [],
+        chapters: [],
+        duration: audioFiles.length * FILE_SEC,
+        ebookFile: ebook ? { ino: 'ebook', metadata: { filename: `${title}.epub`, ext: '.epub', path: p(`${title}.epub`) }, ebookFormat: 'epub' } : null
+      })
+      const li = await Database.libraryItemModel.create({ title, libraryFiles, mediaId: book.id, mediaType: 'book', libraryId, libraryFolderId: folderId, path: p('').slice(0, -1), relPath: title, isFile: false, isMissing })
+      return li.id
+    }
+
+    const runOne = async (id) => {
+      await manager.runItem(await getItem(id), await Database.libraryModel.findByPk(libraryId), { fix: true, userId: 'user-1' })
+      await runAll()
+      return stateOf(id)
+    }
+
+    it('an ebook-only book run by hand is skipped as not applicable, with the reason', async () => {
+      const id = await createBare()
+      const state = await runOne(id)
+      expect(state).to.include({ status: 'skipped', skip: 'ebook-only', reason: 'ebook only, no audio: matching and chapters do not apply' })
+      expect(bookFinder.search.called).to.equal(false)
+      expect(manager.getState(id).skip).to.equal('ebook-only')
+    })
+
+    it('library runs and scans do not queue an ebook-only book, but do queue the audiobook next to it', async () => {
+      const ebookId = await createBare()
+      const bookId = await createItem()
+      const library = await Database.libraryModel.findByPk(libraryId)
+      expect(await manager.runLibrary(library, 'all')).to.deep.equal({ queued: 1 })
+      expect(stateOf(ebookId)).to.equal(undefined)
+      expect(stateOf(bookId)).to.include({ status: 'queued' })
+      await manager.dismiss(bookId)
+      await addItems([ebookId, bookId])
+      expect(stateOf(ebookId)).to.equal(undefined)
+      expect(stateOf(bookId)).to.include({ status: 'queued', trigger: 'scan' })
+    })
+
+    it('audio files the scanner could not read are a failure that says so, not a skip (even with an ebook)', async () => {
+      const id = await createBare({ title: 'Broken Audio', unreadable: 3 })
+      expect(await manager.runLibrary(await Database.libraryModel.findByPk(libraryId), 'all')).to.deep.equal({ queued: 1 })
+      await runAll()
+      expect(stateOf(id)).to.include({ status: 'failed', skip: 'audio-unreadable', reason: 'no playable audio: 3 audio files in the folder could not be read (corrupt or unsupported)' })
+    })
+
+    it('an item with no audio and no ebook fails with that reason', async () => {
+      const id = await createBare({ title: 'Empty', ebook: false })
+      expect(await runOne(id)).to.include({ status: 'failed', skip: 'no-media', reason: 'no audio files and no ebook in the item folder' })
+    })
+
+    it('a book whose audio is all excluded is skipped with that reason (still queued: it has audio)', async () => {
+      const id = await createBare({ title: 'Excluded', audio: [true, true] })
+      expect(await manager.runLibrary(await Database.libraryModel.findByPk(libraryId), 'all')).to.deep.equal({ queued: 1 })
+      await runAll()
+      expect(stateOf(id)).to.include({ status: 'skipped', skip: 'audio-excluded', reason: 'every audio file is excluded from playback (2 files)' })
+    })
+
+    it('a book whose files are missing on disk fails with that reason when run by hand', async () => {
+      const id = await createBare({ title: 'Gone', isMissing: true })
+      expect(await runOne(id)).to.include({ status: 'failed', skip: 'missing', reason: "the item's files are missing on disk" })
+    })
+
+    it('a book with one included audio file among excluded ones is processed normally', async () => {
+      const id = await createBare({ title: 'Partly Excluded', audio: [true, false] })
+      const state = await runOne(id)
+      expect(state.skip).to.equal(undefined)
+      expect(state.status).to.not.equal('skipped')
+      expect(bookFinder.search.called).to.equal(true)
+    })
+  })
+
   describe('gates', () => {
     it('ignores new items when the library mode is off, the server gate is off or the library holds podcasts', async () => {
       const id = await createItem()
@@ -626,7 +713,7 @@ describe('AutoPipelineManager', () => {
         expect(state.chapters).to.include({ result: 'applied' })
       })
 
-      it("a match the catalogue runtimes make is never re-scored: no chapter request in the match step", async () => {
+      it('a match the catalogue runtimes make is never re-scored: no chapter request in the match step', async () => {
         bookFinder.results = [candidate({ duration: T / 60 + 1 })]
         await setLibrarySettings({ autoEpub: false, autoChapters: false })
         const id = await createItem()
@@ -708,7 +795,6 @@ describe('AutoPipelineManager', () => {
         expect(providers()).to.have.length(5)
       })
     })
-
 
     it('a bogus ASIN and no confident title match: review with the candidates, nothing written', async () => {
       bookFinder.asins = { B0BOGUS001: 'missing' }
