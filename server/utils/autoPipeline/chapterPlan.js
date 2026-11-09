@@ -360,11 +360,12 @@ function leadWords(text, n) {
 function retitleFromSpeech(chapters, T) {
   if (!Array.isArray(chapters) || chapters.length < 3) return null
   const n = chapters.length
-  const titles = chapters.map((c) => String(c.title ?? ''))
-  // shifts heard at each start
+  // a file label is matched for the heading left in it ("4 Chapter 2" for "Chapter 2", chapterbotSpeech.fileLabels)
+  const titles = chapters.map((c) => String(c.speech?.listenedFor ?? c.title ?? ''))
+  // shifts heard at each start; a pure file label names no heading, so its start says nothing about a shift
   const heardShifts = chapters.map((c, i) => {
     const out = new Set()
-    if (i === 0 || !c.speech) return out
+    if (i === 0 || !c.speech || c.speech.label) return out
     for (let s = -MAX_TITLE_SHIFT; s <= MAX_TITLE_SHIFT; s++) {
       const j = i - s
       if (j >= 0 && j < n && titleHeardIn(titles[j], c.speech)) out.add(s)
@@ -465,6 +466,97 @@ function retitleFromSpeech(chapters, T) {
   return { offset: k, rows }
 }
 
+/** Heard chapter numbers that follow a file label's counter: at least this many, and this share on one offset */
+const LABEL_OFFSET_MIN = 3
+const LABEL_OFFSET_SHARE = 0.75
+
+/**
+ * File labels whose counter the narrator's chapter numbers follow at one offset ("The Housemaid - 04" is "Chapter 2",
+ * "The Housemaid - 05" is "Chapter 3"): a label start where another number is heard breaks that run, which is the sign
+ * of a wrong start a numbered title would give (another chapter's heading heard there). The chapter indexes of those
+ * starts; none when the heard numbers follow no single offset (a book with interludes between the numbered chapters).
+ *
+ * @param {{index: number, title: string, speech?: Object, retitle?: Object}[]} chapters
+ * @returns {Set<number>}
+ */
+function labelNumberOutliers(chapters) {
+  const rows = []
+  for (const c of chapters || []) {
+    const s = c.speech
+    if (!s?.label || !s.heading || s.late || s.early) continue
+    const heard = /^Chapter (\d+)$/.exec(s.heard || '')
+    const counter = /\d+/.exec(String(c.retitle?.from ?? c.title ?? ''))
+    if (heard && counter) rows.push({ index: c.index, d: Number(heard[1]) - Number(counter[0]) })
+  }
+  const out = new Set()
+  if (rows.length < LABEL_OFFSET_MIN) return out
+  const counts = new Map()
+  for (const r of rows) counts.set(r.d, (counts.get(r.d) || 0) + 1)
+  const [d, n] = [...counts.entries()].sort((a, b) => b[1] - a[1])[0]
+  if (n < LABEL_OFFSET_SHARE * rows.length) return out
+  for (const r of rows) if (r.d !== d) out.add(r.index)
+  return out
+}
+
+/** "Part 1. Three months earlier. Chapter 1." : the part heading and the first heading read after it */
+const PART_LEAD_RE = /^[^A-Za-z0-9]*part[^A-Za-z0-9]+(?:[a-z]+ty[\s-]+)?[A-Za-z0-9]+[^A-Za-z0-9]*/i
+
+/**
+ * The title for a file label from the heading heard at its start: the heading, and after a part heading the chapter
+ * heading read right after it ("Part 1: Chapter 1", "Part 1: Prologue"), as the part's first chapter starts there too.
+ *
+ * @param {{heard: string, after?: string}} speech
+ * @returns {string}
+ */
+function labelHeading(speech) {
+  const heard = speech.heard
+  if (!/^Part \d+$/.test(heard)) return heard
+  const next = chapterbotSpeech.heardHeading(String(speech.after || '').replace(PART_LEAD_RE, ''))
+  return next && !/^Part /.test(next) ? `${heard}: ${next}` : heard
+}
+
+/**
+ * Titles for chapters named after their file (pure file labels, chapterbotSpeech.fileLabels: "The Housemaid - 04",
+ * "Normal People - 002", "Chapter 005 - 00:32:16"): the label names no heading, so the heading heard right at a start
+ * is the chapter's title ("Chapter 2"). Only when at least half the labelled starts heard one, so the list mostly gets
+ * the book's headings; the others keep their label. Also (confident):
+ * - the first chapter, at 0 s, at most FRONT_MATTER_MAX_SEC long and labelled like the second one: "Opening Credits"
+ * - a labelled section after the last heading heard that sounds like the credits (speech.expected false): "End Credits"
+ *
+ * @param {{index: number, title: string, proposedStart?: number, start?: number, speech?: Object}[]} chapters
+ * @param {number} T - book duration in seconds
+ * @returns {{offset: 0, kind: 'labels', rows: {index: number, from: string, to: string, confident: boolean, why: string}[]}|null}
+ */
+function retitleLabels(chapters, T) {
+  if (!Array.isArray(chapters) || chapters.length < 3) return null
+  const n = chapters.length
+  const atStart = (c) => !!c.speech?.label && c.speech.heading === true && !!c.speech.heard && !c.speech.late && !c.speech.early
+  const labelled = chapters.filter((c) => c.index > 0 && c.speech?.label)
+  const heard = labelled.filter(atStart)
+  if (!heard.length || heard.length * 2 < labelled.length) return null
+  const startOf = (c) => Number(c.proposedStart ?? c.start)
+  const endOf = (i) => (i + 1 < n ? startOf(chapters[i + 1]) : T)
+  const template = (t) => String(t ?? '').replace(/\d+/g, '#')
+  const off = labelNumberOutliers(chapters)
+  const rows = []
+  const add = (c, to, why) => {
+    if (to && to !== c.title) rows.push({ index: c.index, from: c.title, to, confident: true, why })
+  }
+  let last = -1
+  chapters.forEach((c, i) => atStart(c) && (last = i))
+  chapters.forEach((c, i) => {
+    if (i === 0) {
+      if (chapters[1]?.speech?.label && template(c.title) === template(chapters[1].title) && startOf(c) < 1 && endOf(0) - startOf(c) <= FRONT_MATTER_MAX_SEC) add(c, 'Opening Credits', 'front-matter')
+      return
+    }
+    // a number off the counter's run: a suggestion only (labelNumberOutliers)
+    if (atStart(c) && off.has(c.index)) rows.push({ index: c.index, from: c.title, to: c.speech.heard, confident: false, why: 'heard-disagrees' })
+    else if (atStart(c)) add(c, labelHeading(c.speech), 'heard')
+    else if (i > last && c.speech?.label && c.speech.expected === false) add(c, 'End Credits', 'back-matter')
+  })
+  return rows.length ? { offset: 0, kind: 'labels', rows } : null
+}
+
 /** A context clip starts this far before the pause a start sits in, in the previous sentence */
 const RECHECK_CONTEXT_SEC = 2.5
 /** ...and is this long; the pause has to end within it with room for a heading */
@@ -529,7 +621,9 @@ function acceptRecheck(first, recheck, at) {
  *   suggested: the proposed chapters with the suggestions too, for the review
  */
 function applyRetitle(snap, T) {
-  const retitle = snap && Array.isArray(snap.chapters) ? retitleFromSpeech(snap.chapters, T) : null
+  const chapters = snap && Array.isArray(snap.chapters) ? snap.chapters : null
+  // a list of file labels is named after the headings heard (retitleLabels), never shifted
+  const retitle = chapters ? (chapters.some((c) => c.speech?.label) ? retitleLabels(chapters, T) : retitleFromSpeech(chapters, T)) : null
   if (!retitle || !retitle.rows.length) return { snap, retitle: null, suggested: null }
   const out = { ...snap, chapters: snap.chapters.map((c) => ({ ...c })), proposedChapters: (snap.proposedChapters || []).map((c) => ({ ...c })) }
   const suggested = out.proposedChapters.map((c) => ({ ...c }))
@@ -557,6 +651,11 @@ function applyRetitle(snap, T) {
  * the review offers the heard ones). Chapters retitled from the speech first (applyRetitle) count as heard when their
  * new title is what was heard, or front or back matter recognised from the speech; a renumbered chapter with no
  * heading heard, and a suggested title that was not applied ('title-unconfirmed'), still need a look.
+ *
+ * File labels ("The Housemaid - 04", chapterbotSpeech.fileLabels): the label names no heading, so any heading heard
+ * right at the start confirms it (speech.heading of assessLabelSpeech), unless its chapter number breaks the run the
+ * other labels' numbers follow ('heard-other-heading', labelNumberOutliers). Their unheard starts are left to the
+ * chapter gap (the label family of unspokenHeadings).
  *
  * Headings the narrator does not read: in a title family (or a run of starts with the same opening words) where most
  * starts heard no heading, the unheard starts that consistently sit in the chapter gap count as confirmed by it
@@ -597,6 +696,10 @@ function evaluatePolicy({ source, snap, extra = [] }) {
   const byCredits = (c) => c.speech?.credits === true && c.speech.expected === false && !c.speech.late && !c.speech.early
   let creditsConfirmed = 0
 
+  // file labels: a heading heard at the start confirms it (chapterbotSpeech.assessLabelSpeech), unless its number breaks
+  // the run the other labels' numbers follow
+  const labelOff = labelNumberOutliers(snap.chapters)
+
   const failing = []
   for (const c of snap.chapters) {
     const why = []
@@ -616,6 +719,7 @@ function evaluatePolicy({ source, snap, extra = [] }) {
       }
     }
     if (c.speech && c.speech.heard && c.speech.heading === false && !titlesDiffer && !titleFromSpeech(c) && !byGap(c)) why.push('heard-other-heading')
+    else if (labelOff.has(c.index)) why.push('heard-other-heading')
     if (c.retitle && !c.retitle.confident) why.push('title-unconfirmed')
     if (why.length) failing.push({ index: c.index, why })
   }
@@ -675,6 +779,8 @@ module.exports = {
   placeholderNumber,
   titleHeading,
   retitleFromSpeech,
+  labelNumberOutliers,
+  retitleLabels,
   applyRetitle,
   RECHECK_CLIP_SEC,
   recheckTargets,

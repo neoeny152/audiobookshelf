@@ -1026,6 +1026,186 @@ function assessSpeech(title, before, after) {
   return { before: before.slice(0, MAX_TEXT), after: after.slice(0, MAX_TEXT), heading, late, early, heard, expected, ...(credits ? { credits: true } : {}) }
 }
 
+/**
+ * File labels. Chapters taken from the file names, or from the chapter marks a ripper wrote, are often named after the
+ * file and not after the heading the narrator reads: "The Housemaid - 03", "Normal People - 002", "The Night Circus 3",
+ * "02. This Thing Between Us A Novel", "Chapter 005 - 00:32:16" (a counter and the section's length), "003", or a
+ * track index in front of the real title ("4 Chapter 2", "02 None of This Is True - Part One - Saturday, 13th July").
+ * The counter in them counts files, not chapters: "The Housemaid - 04" is where the narrator says "Chapter 2". Matched
+ * as headings, every start of such a book was flagged ("heading not heard", "other heading heard"), and the heading
+ * search took the book's title in the opening credits for the heading of "The Night She Disappeared - 02".
+ *
+ * A list is labelled when the first number of at least LABEL_SHARE of its titles runs with the list position (from 0 or
+ * 1: the counter) and one of these says the counter is not a chapter number:
+ * - the rest of the titles starts with the same words, and they are the book's title (or label words such as "Track")
+ * - the titles end in a time stamp (LABEL_TIME_RE), the length rippers write after the counter
+ * - the titles are only the counter, zero-padded ("001", "02")
+ * - the counter comes first and at least half the titles carry a heading of their own after it ("2 Prologue",
+ *   "4 Chapter 2")
+ * What is left of a title after the counter, the book's title and the time stamp is the heading the narrator reads
+ * ("Part One - Saturday, 13th July"). A title with nothing left is a pure label: it names no heading at all.
+ *
+ * @param {(string|undefined)[]} titles - by chapter index (may be sparse: a speech check of some chapters)
+ * @param {{bookTitle?: string}} [opts]
+ * @returns {{kind: 'named'|'timed'|'numbered'|'indexed', heads: (string|null)[]}|null} heads by chapter index: the title
+ *   to listen for (the title itself when it does not follow the counter), null for a pure label; null when the list
+ *   is not labelled
+ */
+function fileLabels(titles, { bookTitle = '' } = {}) {
+  const entries = []
+  if (Array.isArray(titles)) titles.forEach((t, i) => typeof t === 'string' && t.trim() && entries.push({ i, raw: t }))
+  if (entries.length < LABEL_MIN_TITLES) return null
+  const need = Math.ceil(LABEL_SHARE * entries.length)
+  const timed = entries.filter((e) => LABEL_TIME_RE.test(e.raw)).length >= need
+  for (const e of entries) {
+    e.base = timed ? e.raw.replace(LABEL_TIME_RE, '') : e.raw
+    const m = /\d+/.exec(e.base)
+    e.num = m ? { v: Number(m[0]), at: m.index, text: m[0] } : null
+  }
+  let from = null
+  for (const k of [1, 0]) {
+    if (entries.filter((e) => e.num && e.num.v === e.i + k).length >= need) {
+      from = k
+      break
+    }
+  }
+  if (from === null) return null
+  const counted = entries.filter((e) => e.num && e.num.v === e.i + from)
+  for (const e of counted) {
+    e.left = e.base.slice(0, e.num.at).replace(LABEL_SEP_END_RE, '')
+    e.right = e.base.slice(e.num.at + e.num.text.length).replace(LABEL_SEP_START_RE, '')
+    e.rest = `${e.left} ${e.right}`.trim()
+    e.words = labelWords(e.rest)
+  }
+  // the words every title starts with
+  const prefix = []
+  for (;;) {
+    const k = prefix.length
+    const counts = new Map()
+    for (const e of counted) if (e.words.length > k && prefix.every((w, j) => e.words[j] === w)) counts.set(e.words[k], (counts.get(e.words[k]) || 0) + 1)
+    const best = [...counts.entries()].sort((a, b) => b[1] - a[1])[0]
+    if (!best || best[1] < need) break
+    prefix.push(best[0])
+  }
+  const book = labelWords(bookTitle)
+  const startsWith = (a, b) => b.length > 0 && b.length <= a.length && b.every((w, j) => a[j] === w)
+  const bookPrefix = prefix.length > 0 && book.length > 0 && prefix.some((w) => w.length >= 3) && (startsWith(book, prefix) || startsWith(prefix, book))
+  const labelPrefix = prefix.length > 0 && prefix.every((w) => LABEL_WORDS.has(w))
+  let kind = null
+  let strip = 0
+  if (bookPrefix || labelPrefix) {
+    kind = 'named'
+    // the book's title (when the titles' common words run on past it, only that part: "<Book> - Part One - ...")
+    strip = labelPrefix ? prefix.length : Math.min(prefix.length, book.length)
+  } else if (timed) kind = 'timed'
+  else if (counted.every((e) => !e.rest) && counted.some((e) => e.num.text.length > 1 && e.num.text[0] === '0')) kind = 'numbered'
+  else if (counted.every((e) => !e.left) && counted.filter((e) => e.rest && (heardHeading(e.rest) || !isHeadingExpected(e.rest))).length * 2 >= counted.length) kind = 'indexed'
+  if (!kind) return null
+
+  const heads = []
+  for (const e of entries) heads[e.i] = e.raw
+  for (const e of counted) e.head = strip ? cutWords(e.rest, strip) : e.rest
+  // what is left is the same in every title ("01 The Silent Companions - Laura Purcell", "Leviathan Wakes 01/18",
+  // "01 Vicious (Unabridged)"): more of the label, a heading differs from chapter to chapter
+  const sameHead = new Map()
+  for (const e of counted) {
+    const k = labelWords(e.head).join(' ')
+    sameHead.set(k, (sameHead.get(k) || 0) + 1)
+  }
+  for (const e of counted) {
+    const w = labelWords(e.head)
+    let head = e.head
+    // "1 The Boyfriend": the book's title alone is the opening credits' label
+    if (book.length && w.join(' ') === book.join(' ')) head = ''
+    // "Chapter 005 - 00:32:16", "Demon Copperhead - Part 12": only the counter's own word is left, without its number
+    else if (w.every((x) => LABEL_WORDS.has(x) || LABEL_COUNTER_WORDS.has(x))) head = ''
+    else if (sameHead.get(w.join(' ')) >= need) head = ''
+    heads[e.i] = head || null
+  }
+  return { kind, heads }
+}
+
+/** A time stamp or length after a title: "Chapter 005 - 00:32:16", "Track 3 (12:04)" */
+const LABEL_TIME_RE = /\s*(?:[-–—|,]\s*)?[([]?\d{1,3}:\d{2}(?::\d{2})?(?:[.,]\d+)?[)\]]?\s*$/
+/** Separators around the counter of a file label */
+const LABEL_SEP_END_RE = /[\s\-–—_.:#,([]+$/
+const LABEL_SEP_START_RE = /^[\s\-–—_.:,)\]]+/
+/** Words of a file label that are never read out as a heading */
+const LABEL_WORDS = new Set(['track', 'disc', 'disk', 'cd', 'file'])
+/** Heading words that need a number: left without one, they name no heading */
+const LABEL_COUNTER_WORDS = new Set(['chapter', 'part'])
+const LABEL_MIN_TITLES = 3
+const LABEL_SHARE = 0.9
+
+/** Lower case words of a label (apostrophes dropped, anything else non-alphanumeric splits) */
+function labelWords(s) {
+  return String(s || '')
+    .toLowerCase()
+    .replace(/[’']/g, '')
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean)
+}
+
+/** The text after the first n words (labelWords) of s, without the separators in front */
+function cutWords(s, n) {
+  const re = /[A-Za-z0-9’']+/g
+  let m
+  let k = 0
+  let end = 0
+  while (k < n && (m = re.exec(s))) {
+    // a word of apostrophes only is no word (labelWords drops it)
+    if (!/[A-Za-z0-9]/.test(m[0])) continue
+    k++
+    end = m.index + m[0].length
+  }
+  return s.slice(end).replace(LABEL_SEP_START_RE, '').trim()
+}
+
+/**
+ * The speech check of a pure file label (fileLabels): the label names no heading, so any heading heard right at the
+ * start confirms it (heading: true, with `heard` the heading to take as the title), and a section that sounds like the
+ * credits is back matter (expected: false). `label: true` marks the verdict.
+ *
+ * @param {string} before
+ * @param {string} after
+ * @returns {{before: string, after: string, heading: boolean, late: boolean, early: boolean, heard: string|null, expected: boolean, label: true}}
+ */
+function assessLabelSpeech(before, after) {
+  before = String(before || '')
+  after = String(after || '')
+  const credits = CREDITS_SPEECH_RE.test(`${after} `)
+  const heard = credits ? null : heardHeading(after)
+  return { before: before.slice(0, MAX_TEXT), after: after.slice(0, MAX_TEXT), heading: !!heard, late: false, early: false, heard, expected: !credits, label: true }
+}
+
+/**
+ * The speech check of the chapters of a list, by chapter index: titles that are file labels (fileLabels) are checked
+ * for the heading left in them, or as a pure label (assessLabelSpeech); a verdict checked for a heading other than the
+ * title carries it as `listenedFor`. Other lists are checked title by title (assessSpeech).
+ *
+ * @param {(string|undefined)[]} titles - by chapter index
+ * @param {{bookTitle?: string}} [opts]
+ * @returns {{head: (index: number) => string|null, assess: (index: number, before: string, after: string) => Object}}
+ *   head: the title listened for, null for a pure label
+ */
+function speechAssessor(titles, { bookTitle = '' } = {}) {
+  const labels = fileLabels(titles, { bookTitle })
+  const head = (index) => {
+    const h = labels ? labels.heads[index] : undefined
+    return h === undefined ? (titles?.[index] ?? '') : h
+  }
+  return {
+    head,
+    assess(index, before, after) {
+      if (!labels) return assessSpeech(titles?.[index], before, after)
+      const h = head(index)
+      if (h === null) return assessLabelSpeech(before, after)
+      const verdict = assessSpeech(h, before, after)
+      return h === titles[index] ? verdict : { ...verdict, listenedFor: h }
+    }
+  }
+}
+
 /** Words of the before clip that anchor a context clip (textAfterAnchor) */
 const ANCHOR_WORDS = 3
 
@@ -1065,6 +1245,7 @@ function textAfterAnchor(context, before) {
  *
  * @param {Object} params
  * @param {string[]} params.titles - resolved chapter titles, by index
+ * @param {string} [params.bookTitle] - the book's title, to recognise file labels ("<Book> - 03", see fileLabels)
  * @param {Set<string>} [params.skipReasons] - proposals with these reasons are not checked
  * @param {Object} [params.client] - chapterbotClient (tests)
  * @param {() => number} [params.now]
@@ -1076,7 +1257,9 @@ function textAfterAnchor(context, before) {
  *   sidecar with WORKERS > 1 transcribes more clips at once
  * @returns {{verify: Function}}
  */
-function createVerifier({ titles, skipReasons = new Set(), client = chapterbotClient, now = Date.now, deadlineMs = VERIFY_DEADLINE_MS, maxStarts = MAX_VERIFY_STARTS, batchSize = BATCH_SIZE }) {
+function createVerifier({ titles, bookTitle = '', skipReasons = new Set(), client = chapterbotClient, now = Date.now, deadlineMs = VERIFY_DEADLINE_MS, maxStarts = MAX_VERIFY_STARTS, batchSize = BATCH_SIZE }) {
+  // file labels ("The Housemaid - 03") are checked for the heading left in them, see fileLabels
+  const assessor = speechAssessor(titles, { bookTitle })
   // the budget covers the snap that runs before verify(), so it starts now
   const deadlineAt = now() + deadlineMs
   return {
@@ -1133,7 +1316,7 @@ function createVerifier({ titles, skipReasons = new Set(), client = chapterbotCl
           // the sidecar echoes each start; match within a millisecond
           const r = results.find((x) => Math.abs(x.start - p.proposedStart) < 0.001)
           if (!r) continue
-          const speech = assessSpeech(titles[p.index], r.before, r.after)
+          const speech = assessor.assess(p.index, r.before, r.after)
           verdicts.push({ index: p.index, speech, ...(speech.late || speech.early ? { confidence: 'low' } : {}) })
         }
         b += size
@@ -1155,6 +1338,9 @@ module.exports = {
   closingWordsAtStart,
   creditsAtStart,
   assessSpeech,
+  fileLabels,
+  assessLabelSpeech,
+  speechAssessor,
   textAfterAnchor,
   createVerifier
 }

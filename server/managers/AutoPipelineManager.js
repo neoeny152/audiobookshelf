@@ -1543,9 +1543,10 @@ class AutoPipelineManager extends EventEmitter {
    *
    * @returns {Promise<{busy: boolean, unchecked: number[], warnings: string[], progress: boolean}>}
    */
-  async runSpeechCheck({ snap, timeline, speech, onChunk, check = () => {}, signal = null }) {
+  async runSpeechCheck({ snap, timeline, speech, bookTitle = '', onChunk, check = () => {}, signal = null }) {
     const titles = snap.chapters.map((c) => c.title)
-    const common = { titles, skipReasons: chapterSnap.SKIP_REASONS, client: this.speechClient, now: this.now, deadlineMs: this.timing.speechChunkDeadlineMs, maxStarts: SPEECH_CHUNK }
+    // the book's title: file labels ("<Book> - 03") are listened to for the heading left in them (chapterbotSpeech.fileLabels)
+    const common = { titles, bookTitle, skipReasons: chapterSnap.SKIP_REASONS, client: this.speechClient, now: this.now, deadlineMs: this.timing.speechChunkDeadlineMs, maxStarts: SPEECH_CHUNK }
     const plainWanted = snap.chapters.filter((c) => c.index > 0 && c.proposedStart >= 1 && !chapterSnap.SKIP_REASONS.has(c.reason) && !(String(c.index) in speech))
     const plain = await this.runSpeechChunks({
       wanted: plainWanted,
@@ -1856,14 +1857,15 @@ class AutoPipelineManager extends EventEmitter {
       const proposed = plainChapters(merged.proposedChapters)
       const forReview = suggested ? plainChapters(suggested) : proposed
       const summary = chapterPlan.summarizeFailing(evaluation)
-      const retitled = retitle ? { offset: retitle.offset, titles: retitle.rows.filter((r) => r.confident).length, suggested: retitle.rows.filter((r) => !r.confident).length } : null
+      const retitled = retitle ? { offset: retitle.offset, ...(retitle.kind ? { kind: retitle.kind } : {}), titles: retitle.rows.filter((r) => r.confident).length, suggested: retitle.rows.filter((r) => !r.confident).length } : null
       // headings the narrator does not read: how many starts the chapter gap confirmed, and the headings read in their
       // place (offered in the chapter editor and the review, never applied)
       const unspoken = evaluation.headingsUnspoken ? { ...evaluation.headingsUnspoken, spokenTitles: evaluation.spokenTitles.length } : null
       const base = { ...keep, current: kind, source, diffSec: source.diffSec ?? null, count: proposed.length, failing: evaluation.failing, blockers: evaluation.blockers, ...(retitled ? { retitled } : {}), ...(unspoken ? { headingsUnspoken: unspoken } : {}), ...(evaluation.creditsConfirmed ? { creditsConfirmed: evaluation.creditsConfirmed } : {}) }
       if (unspoken) this.log(state, 'chapters', `headings not read by the narrator: ${unspoken.confirmed} starts confirmed by the chapter gap (${unspoken.families.map((f) => `"${f.key}"`).join(', ')})${unspoken.spokenTitles ? `; ${unspoken.spokenTitles} spoken headings offered as titles` : ''}`)
       if (evaluation.creditsConfirmed) this.log(state, 'chapters', `front or back matter: ${evaluation.creditsConfirmed} starts confirmed by the closing credits heard right at them`)
-      if (retitled) this.log(state, 'chapters', `titles from the speech: the list numbers are ${retitled.offset} ahead of the spoken ones; ${retitled.titles} titles changed, ${retitled.suggested} suggested for review`)
+      if (retitled?.kind === 'labels') this.log(state, 'chapters', `titles from the speech: the chapters were named after their files; ${retitled.titles} named after the heading heard at their start`)
+      else if (retitled) this.log(state, 'chapters', `titles from the speech: the list numbers are ${retitled.offset} ahead of the spoken ones; ${retitled.titles} titles changed, ${retitled.suggested} suggested for review`)
       this.log(state, 'chapters', `${evaluation.apply ? 'passes' : 'fails'} the apply policy (${merged.chapters.length} chapters, moved ${merged.stats?.moved ?? '?'}${summary ? `; ${summary}` : ''})`)
 
       if (!evaluation.apply) {
@@ -1951,6 +1953,7 @@ class AutoPipelineManager extends EventEmitter {
       snap: analysis.snap,
       timeline,
       speech: analysis.speech,
+      bookTitle: libraryItem.media?.title || libraryItem.title || '',
       onChunk: () => {
         check()
         return this.store.saveAnalysis(libraryItem.id, analysis)

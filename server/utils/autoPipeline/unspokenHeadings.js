@@ -27,6 +27,12 @@
  * and at least GAP_MIN_SHARE of the family's unheard starts are confirmed that way. A family where the unheard starts
  * do not consistently sit in the chapter gap confirms none of them: those are the books whose list is off.
  *
+ * Chapters named after their file (chapterbotSpeech.fileLabels: "Normal People - 002", "Chapter 005 - 00:32:16") are
+ * one family, kind 'label'. A label names no heading, so a start where none is heard is not a sign of a wrong start
+ * even when most labelled starts heard one (We Love You, Bunny reads "Chapter 4" at the chapters and only a name or
+ * nothing at the interludes between them): the label family's unheard starts are checked against the chapter gap
+ * whatever share of the family heard a heading, with the same rules and thresholds.
+ *
  * Spoken titles: when an unspoken family's starts consistently open with a short heading of their own (the word before
  * a marker that repeats, "Exocarp. Noun."; or a short lead that repeats, the POV name "Rowan." / "Fen."), those words
  * are offered as titles. They are never applied without a person choosing them.
@@ -252,10 +258,17 @@ function findUnspokenHeadings(chapters, { headingConfirmed = () => false } = {})
   }
   const sameCount = new Map()
   for (const c of members) {
+    if (c.speech.label) continue
     const k = titleFamily(c.title) ? null : sameTitleKey(c.title)
     if (k) sameCount.set(k, (sameCount.get(k) || 0) + 1)
   }
   for (const c of members) {
+    // chapters named after their file ("Normal People - 002", chapterbotSpeech.fileLabels) are one family: the label
+    // names no heading, and a narrator who reads none at all leaves every start to the chapter gap
+    if (c.speech.label) {
+      add('label:file label', c)
+      continue
+    }
     const fam = titleFamily(c.title)
     if (fam) add(`title:${fam}`, c)
     else {
@@ -278,7 +291,9 @@ function findUnspokenHeadings(chapters, { headingConfirmed = () => false } = {})
   for (const [key, group] of groups) {
     if (group.length < UNSPOKEN_MIN_MEMBERS) continue
     const heardish = group.filter((c) => heardOk(c) || c.speech.late || c.speech.early).length
-    if (heardish * 2 >= group.length) continue
+    // a file label promises no heading: its unheard starts are left to the chapter gap even where most starts heard
+    // one (the narrator reads the chapters' headings, the interludes between them have none)
+    if (heardish * 2 >= group.length && !key.startsWith('label:')) continue
     const unheard = group.filter((c) => !heardOk(c))
     const pattern = spokenPattern(unheard.map((c) => ({ index: c.index, after: c.speech.after })))
     const gapMedian = median(group.filter((c) => !afterFrontMatter(c)).map(pauseOf))

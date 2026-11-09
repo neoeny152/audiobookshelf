@@ -309,6 +309,7 @@ function mergeWords(into, words) {
  *
  * @param {Object} params
  * @param {string[]} params.titles
+ * @param {string} [params.bookTitle] - the book's title, to recognise file labels (chapterbotSpeech.fileLabels)
  * @param {Set<string>} [params.skipReasons]
  * @param {number} [params.leadSec]
  * @param {string} [params.cacheKey] - per book (and audio); anchors found are reused by the next batch
@@ -323,7 +324,10 @@ function mergeWords(into, words) {
  * @param {{ref: number, found: number}[]} [params.seedAnchors] - headings found before (e.g. by an earlier chunk of
  *   the auto pipeline's speech check, which keeps its verdicts across restarts): reference start -> located start
  */
-function createLocator({ titles, skipReasons = new Set(), leadSec = 0.25, cacheKey = null, client = chapterbotClient, now = Date.now, deadlineMs = speech.VERIFY_DEADLINE_MS, maxStarts = speech.MAX_VERIFY_STARTS, fallback = null, seedAnchors = [], ladder = null }) {
+function createLocator({ titles, bookTitle = '', skipReasons = new Set(), leadSec = 0.25, cacheKey = null, client = chapterbotClient, now = Date.now, deadlineMs = speech.VERIFY_DEADLINE_MS, maxStarts = speech.MAX_VERIFY_STARTS, fallback = null, seedAnchors = [], ladder = null }) {
+  // file labels ("The Housemaid - 03") are searched for the heading left in them; a pure label names none, so nothing
+  // is searched for it (its words are the book's title, which the opening credits say), see chapterbotSpeech.fileLabels
+  const assessor = speech.speechAssessor(titles, { bookTitle })
   const deadlineAt = now() + deadlineMs
   const cost = (sec) => EST_MS_PER_REQUEST + EST_MS_PER_AUDIO_SEC * sec
 
@@ -393,8 +397,8 @@ function createLocator({ titles, skipReasons = new Set(), leadSec = 0.25, cacheK
       for (let k = 0; k < checked.length; k++) {
         const p = checked[k]
         if (signal?.aborted) break
-        const title = titles[p.index]
-        const search = searchKey(title)
+        const title = assessor.head(p.index)
+        const search = title === null ? null : searchKey(title)
         // anchors are kept on the caller's reference times: a reference list's offsets against the audio are steadier
         // there than on the re-anchored ones, whose rate past the last part file is only an estimate
         const ref = referenceOf(p)
@@ -413,11 +417,11 @@ function createLocator({ titles, skipReasons = new Set(), leadSec = 0.25, cacheK
         try {
           mergeWords(words, await transcribe(firstFrom, firstTo))
           if (!search) {
-            const tail = tailKey(title)
+            const tail = title === null ? null : tailKey(title)
             const atStart = tail ? clipsAround(words, p.proposedStart) : null
-            if (tail && !speech.assessSpeech(title, atStart.before, atStart.after).heading) hit = headingJustBefore(words, tail, p.proposedStart)
+            if (tail && !assessor.assess(p.index, atStart.before, atStart.after).heading) hit = headingJustBefore(words, tail, p.proposedStart)
             // a credits section: where its closing words begin (creditsStart), in the first window only
-            if (!hit && isCreditsTitle(title)) {
+            if (!hit && title !== null && isCreditsTitle(title)) {
               hit = creditsStart(words, firstFrom, firstTo, center)
               // the credits heard right at the start settle it: not moved to a prediction from the headings around it
               if (!hit) {
@@ -438,7 +442,7 @@ function createLocator({ titles, skipReasons = new Set(), leadSec = 0.25, cacheK
             // composite heading, or another chapter's): the start is a chapter start, wider windows find nothing better
             // (they cost a 2 and a 6 minute transcription per chapter)
             const atStart = hit ? null : clipsAround(words, p.proposedStart)
-            const plainAtStart = atStart ? speech.assessSpeech(title, atStart.before, atStart.after) : null
+            const plainAtStart = atStart ? assessor.assess(p.index, atStart.before, atStart.after) : null
             // another chapter's heading settles it only when the one before was off by the same number (the titles are
             // shifted, see chapterPlan.retitleFromSpeech; a drifting list does not land on chapter starts like that)
             const shift = plainAtStart && !plainAtStart.late && !plainAtStart.early ? headingShift(title, plainAtStart.heard) : null
@@ -511,7 +515,7 @@ function createLocator({ titles, skipReasons = new Set(), leadSec = 0.25, cacheK
         }
         // the plain verdict, heard at the (possibly located) start; a found heading word always opens the after-clip
         const clips = clipsAround(words, hit ? Math.min(leadInAt !== null ? hit.start : start, hit.start - 2 * WORD_END_SLACK) : start)
-        const sp = speech.assessSpeech(title, clips.before, clips.after)
+        const sp = assessor.assess(p.index, clips.before, clips.after)
         if (start !== p.proposedStart) sp.located = true
         // how long the lead-in before the heading runs (the speech was heard at the heading, not at the start)
         if (leadInAt !== null) sp.leadIn = Math.round((hit.start - p.proposedStart) * 10) / 10
@@ -543,7 +547,7 @@ function createLocator({ titles, skipReasons = new Set(), leadSec = 0.25, cacheK
           try {
             const near = await transcribe(at - BEFORE_SEC - 2, at + AFTER_SEC + 2)
             const clips = clipsAround(near, at)
-            verdict.speech = { ...speech.assessSpeech(titles[p.index], clips.before, clips.after), predicted: true }
+            verdict.speech = { ...assessor.assess(p.index, clips.before, clips.after), predicted: true }
             if (verdict.speech.late || verdict.speech.early) verdict.confidence = 'low'
             else delete verdict.confidence
           } catch (error) {

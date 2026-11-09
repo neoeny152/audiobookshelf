@@ -1034,7 +1034,7 @@ class LibraryItemController {
     const warnings = []
     const speech = {}
     try {
-      const verifier = chapterbotSpeech.createVerifier({ titles, maxStarts: chapterSpeechCheck.MAX_SPEECH_STARTS, batchSize: chapterSpeechCheck.MAX_SPEECH_STARTS })
+      const verifier = chapterbotSpeech.createVerifier({ titles, bookTitle: media.title || '', maxStarts: chapterSpeechCheck.MAX_SPEECH_STARTS, batchSize: chapterSpeechCheck.MAX_SPEECH_STARTS })
       const proposals = chapters.filter((c) => c.index > 0 && c.start >= 1).map((c) => Object.freeze({ index: c.index, proposedStart: c.start, reason: 'speech' }))
       const outcome = await verifier.verify({ proposals, timeline, signal: ac.signal })
       if (ac.signal.aborted) return
@@ -1129,9 +1129,9 @@ class LibraryItemController {
     const verifiers = []
     if (options.verify) {
       const titles = chapters.map((chapter, i) => chapterSnap.resolveTitle(chapter.title, media.chapters, i))
-      const plain = chapterbotSpeech.createVerifier({ titles, skipReasons: chapterSnap.SKIP_REASONS })
+      const plain = chapterbotSpeech.createVerifier({ titles, bookTitle: media.title || '', skipReasons: chapterSnap.SKIP_REASONS })
       // options.locate (default on): headings not heard at their start are searched for in a wider transcript
-      verifiers.push(options.locate ? chapterLocate.createLocator({ titles, skipReasons: chapterSnap.SKIP_REASONS, leadSec: options.leadSec, cacheKey: `${libraryItem.id}:${T.toFixed(3)}`, fallback: plain }) : plain)
+      verifiers.push(options.locate ? chapterLocate.createLocator({ titles, bookTitle: media.title || '', skipReasons: chapterSnap.SKIP_REASONS, leadSec: options.leadSec, cacheKey: `${libraryItem.id}:${T.toFixed(3)}`, fallback: plain }) : plain)
     }
 
     try {

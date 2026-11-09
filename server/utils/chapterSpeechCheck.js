@@ -54,7 +54,10 @@ async function recheckHeadings({ chapters, speech, titles, files, client = chapt
       if (!r || !first?.speech) continue
       rechecked++
       const rest = chapterbotSpeech.textAfterAnchor(r.after, first.speech.before)
-      const verdict = rest === null ? null : chapterbotSpeech.assessSpeech(titles[t.index], first.speech.before, rest)
+      // a file label is checked the way its first verdict was: as a pure label, or for the heading left in it
+      const c = chapters.find((x) => x.index === t.index)
+      const title = !c?.retitle && first.speech.listenedFor ? first.speech.listenedFor : titles[t.index]
+      const verdict = rest === null ? null : first.speech.label && !c?.retitle ? chapterbotSpeech.assessLabelSpeech(first.speech.before, rest) : chapterbotSpeech.assessSpeech(title, first.speech.before, rest)
       const kept = chapterPlan.acceptRecheck(first.speech, verdict, t.at)
       if (kept.heading === true || kept.heard) confirmed++
       speech[String(t.index)] = { ...first, speech: kept }
@@ -99,7 +102,9 @@ function validateSpeechChapters(value, T, { max, withSpeech = false }) {
         heard: typeof s.heard === 'string' ? s.heard.slice(0, 100) : null,
         expected: s.expected !== false,
         before: text(s.before),
-        after: text(s.after)
+        after: text(s.after),
+        // a file label's verdict (chapterbotSpeech.assessLabelSpeech): no title shift, its own unspoken family
+        ...(s.label === true ? { label: true } : {})
       }
     }
     // the snap's verdict, for the book-level rules over the whole list (chapterPlan.unspokenHeadings)
