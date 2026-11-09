@@ -17,7 +17,7 @@ const chapterSnapRunner = require('../utils/chapterSnapRunner')
 const { applyChapters, isValidChapterPayload } = require('../utils/applyChapters')
 const { PipelineStore } = require('../utils/autoPipeline/store')
 const { normalizeAutoPipelineSettings, isGateOn, effectiveProvider, isAudibleProvider, regionForProvider } = require('../utils/autoPipeline/settings')
-const { itemForScoring, pickMatch, scoreCandidate, isOtherBook, fileRegionOf, isBlurbSubtitle, searchTitleFor, isSameBookOtherRuntime, isCloseEdition, storesForLanguage, otherEditionOf, expectedLanguage, MAX_CANDIDATES, KEEP_CANDIDATES } = require('../utils/autoPipeline/matchScore')
+const { itemForScoring, pickMatch, scoreCandidate, isOtherBook, fileRegionOf, isBlurbSubtitle, searchTitleFor, searchQueriesFor, isSameBookOtherRuntime, isCloseEdition, storesForLanguage, otherEditionOf, expectedLanguage, MAX_CANDIDATES, KEEP_CANDIDATES, MAX_EXTRA_SEARCHES, MAX_KEYWORD_SEARCHES } = require('../utils/autoPipeline/matchScore')
 const chapterPlan = require('../utils/autoPipeline/chapterPlan')
 const { getItemHealth } = require('../utils/itemHealth')
 
@@ -59,6 +59,13 @@ const EPUB_OK_CHAPTERS = new Set(['applied', 'kept', 'approved', 'not-run', 'wou
 const MAX_ATTEMPTS = 3
 /** match threshold of a "Fix automatically" run (its scores use the measured MP3 length) */
 const FIX_MIN_CONFIDENCE = 90
+
+/** "title author" keyword searches, one per author (the title alone without one) */
+function uniqueKeywords(title, authors) {
+  if (!title) return []
+  const list = authors.length ? authors.map((a) => `${title} ${a}`) : [title]
+  return [...new Set(list.map((k) => k.replace(/\s+/g, ' ').trim()))]
+}
 /** books of a library the nightly sweep keeps waiting in the queue at a time */
 const SWEEP_BATCH = 10
 /** Snap rounds while each round analyses more (a round only stops at its deadline); a safety cap */
@@ -1212,10 +1219,16 @@ class AutoPipelineManager extends EventEmitter {
       let picked = pickMatch(item, results, minConfidence)
       // only when the catalogue runtimes decide nothing: a match they make is never re-scored
       if (picked.result !== 'matched') picked = pickMatch(item, await this.measuredRuntimes(state, finder, item, results, region, language), minConfidence)
+      this.logDecision(state, `title search "${searchTitleFor(item)}" in region ${region}`, picked)
+      // the tags may be noisy (a series code in the title, the narrator as author, a typo): more searches, pooled; not
+      // in the other stores, which are only asked once the library's store found the book through the tags
+      if (picked.result !== 'matched' && path !== 'title-search-other-store') {
+        const wider = await this.widerSearch(state, finder, libraryItem, item, searchProvider, results, minConfidence, region, language)
+        if (wider) picked = wider
+      }
       const decision = this.annotate(picked, path, region)
       decisions.push(decision)
-      paths.push({ path: decision.path, region, result: decision.result, confidence: decision.confidence })
-      this.logDecision(state, `title search "${searchTitleFor(item)}" in region ${region}`, decision)
+      paths.push({ path: decision.path, region, result: decision.result, confidence: decision.confidence, ...(decision.searches ? { searches: decision.searches } : {}) })
       return decision
     }
     for (const region of regions) {
@@ -1340,6 +1353,65 @@ class AutoPipelineManager extends EventEmitter {
       results = await finder.search(libraryItem, provider, media.title, media.authorName, media.isbn, null, { maxFuzzySearches: 1 })
     }
     return (Array.isArray(results) ? results : []).slice(0, MAX_CANDIDATES)
+  }
+
+  /**
+   * After a title search without a confident match: title + author searches with the tidied title, the folder and
+   * album titles, the author field's single names, the other local author records and the narrators
+   * (searchQueriesFor), then, when none finds anything, Audible keyword searches (typo tolerant). The results are
+   * pooled with the first search's and scored together, so another edition found by any search still makes the match
+   * ambiguous. Stops at the first confident match.
+   *
+   * @returns {Promise<Object|null>} the pooled decision (with `searches`, the number of extra searches), or null when
+   *   there was nothing else to search
+   */
+  async widerSearch(state, finder, libraryItem, item, provider, firstResults, minConfidence, region = null, language = null) {
+    const { searches, titles, authors } = searchQueriesFor(item)
+    const pool = []
+    const seen = new Set()
+    const addResults = (results) => {
+      for (const r of (Array.isArray(results) ? results : []).slice(0, MAX_CANDIDATES)) {
+        if (!r || typeof r !== 'object') continue
+        const key = r.asin || `${r.title}|${r.author}|${r.duration}`
+        if (seen.has(key)) continue
+        seen.add(key)
+        pool.push(r)
+      }
+    }
+    addResults(firstResults)
+    const firstCount = pool.length
+    const maxPool = MAX_CANDIDATES * (1 + MAX_EXTRA_SEARCHES + MAX_KEYWORD_SEARCHES)
+    let decision = null
+    let count = 0
+    const tryPool = (what) => {
+      decision = { ...pickMatch(item, pool, minConfidence, maxPool), searches: count }
+      this.logDecision(state, what, decision)
+      return decision.result === 'matched'
+    }
+    for (const q of searches) {
+      count++
+      const results = await finder.search(libraryItem, provider, q.title, q.author, null, null, { maxFuzzySearches: 0 })
+      if (!Array.isArray(results) || !results.length) continue
+      addResults(results)
+      if (tryPool(`title search "${q.title}" by "${q.author}"`)) return decision
+    }
+    if (!pool.length && typeof finder.searchAudibleKeywords === 'function') {
+      const keywords = uniqueKeywords(titles[0], authors.slice(0, MAX_KEYWORD_SEARCHES))
+      for (const k of keywords) {
+        count++
+        const results = await finder.searchAudibleKeywords(libraryItem, provider, k)
+        if (!Array.isArray(results) || !results.length) continue
+        addResults(results)
+        if (tryPool(`keyword search "${k}"`)) return decision
+      }
+    }
+    // nothing found beyond the first search: its decision (with measured runtimes) stands
+    if (!count || pool.length === firstCount) return null
+    if (decision?.result === 'matched') return decision
+    // as for the first search: when the catalogue runtimes decide nothing, the chapter runtimes of the same book
+    const measured = { ...pickMatch(item, await this.measuredRuntimes(state, finder, item, pool, region, language), minConfidence, maxPool), searches: count }
+    this.logDecision(state, 'pooled searches with chapter runtimes', measured)
+    return measured
   }
 
   /**

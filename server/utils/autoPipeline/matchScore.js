@@ -11,6 +11,8 @@
 const { levenshteinSimilarity } = require('../index')
 const { cleanTitleForCompares, cleanAuthorForCompares } = require('../../finders/BookFinder')
 const { getTotalDrift } = require('../mp3SeekIndex')
+const { getBookDataFromDir } = require('../scandir')
+const parseNameString = require('../parsers/parseNameString')
 
 const WEIGHTS = Object.freeze({ title: 0.35, author: 0.25, duration: 0.25, narrator: 0.1, series: 0.05 })
 /** Candidates scored per search (the search returns them sorted by duration difference) */
@@ -43,7 +45,52 @@ const CAPS = Object.freeze({
  * @property {number|null} durationSec
  * @property {{name: string, sequence: string|null}[]} series
  * @property {string|null} [language] - languageName of the book's language tag
+ * @property {string[]} [altTitles] - other local records of the title (folder name, album tag)
+ * @property {string[][]} [altAuthors] - other local records of the authors (album artist / artist tags, folders)
  */
+
+const uniqueStrings = (values) => [...new Set(values.filter((v) => typeof v === 'string' && v.trim()).map((v) => v.replace(/\s+/g, ' ').trim()))]
+const parseNames = (value) => (typeof value === 'string' && value.trim() ? parseNameString.parse(value)?.names || [] : [])
+
+/**
+ * The other places a library item records its title and authors, besides the book metadata the scanner chose: the
+ * folder layout as the stock scanner reads it (Author/Series/Title, and the top folder of a deeper layout), the album
+ * tag, and the album artist and artist tags of the first audio file. Rips often put the narrator in the artist tag, or
+ * the series name or title in the author, while one of these still holds the real one.
+ *
+ * @param {import('../../models/LibraryItem')} libraryItem - expanded
+ * @returns {{altTitles: string[], altAuthors: string[][]}}
+ */
+function localMetadataSources(libraryItem) {
+  const altTitles = []
+  const altAuthors = []
+  const relPath = typeof libraryItem?.relPath === 'string' ? libraryItem.relPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '') : ''
+  // a single file in the library folder has no folder of its own; a single folder is the title, not an author
+  const parts = libraryItem?.isFile ? [] : relPath.split('/').filter(Boolean)
+  if (parts.length) {
+    const fromDir = getBookDataFromDir(parts.join('/'))
+    if (fromDir.title) altTitles.push(fromDir.title)
+    if (parts.length >= 2) {
+      if (fromDir.authors?.length) altAuthors.push(fromDir.authors)
+      if (parts.length > 3) altAuthors.push(parseNames(parts[0]))
+    }
+  }
+  const tags = (libraryItem?.media?.includedAudioFiles || []).find((af) => af?.metaTags)?.metaTags || {}
+  if (typeof tags.tagAlbum === 'string') altTitles.push(tags.tagAlbum)
+  for (const tag of [tags.tagAlbumArtist, tags.tagArtist]) altAuthors.push(parseNames(tag))
+  const seen = new Set()
+  return {
+    altTitles: uniqueStrings(altTitles),
+    altAuthors: altAuthors
+      .map((names) => uniqueStrings(names))
+      .filter((names) => {
+        const key = names.join('|').toLowerCase()
+        if (!names.length || seen.has(key)) return false
+        seen.add(key)
+        return true
+      })
+  }
+}
 
 /**
  * The fields of a library item the scorer looks at.
@@ -60,7 +107,8 @@ function itemForScoring(libraryItem) {
     narrators: (media.narrators || []).filter(Boolean),
     durationSec: Number.isFinite(media.duration) && media.duration > 0 ? media.duration + getTotalDrift(media.includedAudioFiles).drift : null,
     series: (media.series || []).map((s) => ({ name: s.name, sequence: s.bookSeries?.sequence ?? null })),
-    language: languageName(media.language)
+    language: languageName(media.language),
+    ...localMetadataSources(libraryItem)
   }
 }
 
@@ -78,11 +126,30 @@ function escapeRe(s) {
 }
 
 const SEP = String.raw`[\s,.:;_\-–—()\[\]#]*`
-const NUMBER = String.raw`(?:book|bk|vol|volume|no|number)?\.?\s*#?\s*\d+(?:\.\d+)?`
+const ROMAN = String.raw`(?:x{0,2}(?:ix|iv|v?i{0,3}))`
+const NUMBER = String.raw`(?:(?:book|bk|vol|volume|no|number)?\.?\s*#?\s*\d+(?:\.\d+)?|(?:book|bk|vol|volume)?\.?\s*\b${ROMAN}\b)`
+/** words a mistyped title repeats ("The The 4 Disciplines of Execution") */
+const REPEATED_WORD = /\b(the|a|an|of|and|to|in|on)\s+\1\b/gi
+
+/**
+ * The initials of a series name ("Zodiac Academy" -> "za", "Harry Potter (Narrated by Stephen Fry)" -> "hp"), for
+ * title prefixes that abbreviate the series ("ZA - Ruthless Fae", "HP07: Harry Potter and ...").
+ */
+function seriesInitials(name) {
+  const words = String(name || '')
+    .replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')
+    .split(/[\s\-–—:,]+/)
+    .filter((w) => /^[a-z]/i.test(w))
+  if (words.length > 1 && /^the$/i.test(words[0])) words.shift()
+  return words.length >= 2 ? words.map((w) => w[0].toLowerCase()).join('') : null
+}
 
 /**
  * Item title variants without series and book number decorations, e.g. "Dungeon Crawler Carl 01 - Carl's Doomsday
- * Scenario" -> "Carl's Doomsday Scenario", "Black Ice (Book 3)" -> "Black Ice".
+ * Scenario" -> "Carl's Doomsday Scenario", "Black Ice (Book 3)" -> "Black Ice", "Golden Son [Red Rising II]" ->
+ * "Golden Son", "ZA - Ruthless Fae" -> "Ruthless Fae" (ZA: the initials of the Zodiac Academy series), "14 A Memory of
+ * Light" -> "A Memory of Light", "The The 4 Disciplines" -> "The 4 Disciplines". Book numbers are left to
+ * numberConflict, which caps a candidate that does not have the number the item title has.
  *
  * @param {string} title
  * @param {string[]} seriesNames - the item's and the candidate's series
@@ -94,6 +161,7 @@ function titleVariants(title, seriesNames) {
     const t = v.replace(/\s+/g, ' ').trim()
     if (t && !variants.includes(t)) variants.push(t)
   }
+  const initials = new Set(seriesNames.map(seriesInitials).filter(Boolean))
   const stripNumbers = (t) =>
     t
       // "Book 3", "Vol. 2", "#4", "Book Three" stay out of the comparison
@@ -102,15 +170,41 @@ function titleVariants(title, seriesNames) {
       // a leading track or list index: "01 - ", "1. "
       .replace(/^\s*\d+(?:\.\d+)?\s*[-–—.:)]+\s*/, '')
       .replace(/[\s\-–—:,]+$/, '')
-  add(stripNumbers(title))
+  // decorations that are never part of a title, each tried alone and all together
+  const tidy = [
+    // a bracketed tag: "[Red Rising II]", "[Pen Pals Duet, bk 1]", "[Dramatized Adaptation]"
+    (t) => t.replace(/\s*\[[^\]]*\]\s*/g, ' '),
+    (t) => t.replace(REPEATED_WORD, '$1'),
+    // a leading book number without a separator: "14 A Memory of Light"
+    (t) => t.replace(/^\s*\d{1,3}\s+(?=[a-z])/i, ''),
+    // a series abbreviation: "ZA - Ruthless Fae", "HP07: Harry Potter and the Deathly Hallows"
+    (t) => {
+      const m = t.match(/^\s*([A-Z]{2,5})\s*\d{0,3}\s*(?::|\s[-–—])\s*(\S.*)$/)
+      return m && initials.has(m[1].toLowerCase()) ? m[2] : t
+    }
+  ]
+  const bases = [title]
+  for (const fn of tidy) {
+    const alone = fn(title).replace(/\s+/g, ' ').trim()
+    if (alone && !bases.includes(alone)) bases.push(alone)
+  }
+  const all = tidy
+    .reduce((t, fn) => fn(t), title)
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (all && !bases.includes(all)) bases.push(all)
+  for (const base of bases) {
+    add(base)
+    add(stripNumbers(base))
+  }
   for (const name of seriesNames) {
     if (!name || name.length < 3) continue
     const n = escapeRe(name.trim())
     // series prefix: "Series 01 - Title", "Series, Book 1: Title", "Series #1 - Title"
     const prefix = new RegExp(String.raw`^\s*${n}${SEP}(?:${NUMBER})?${SEP}`, 'i')
-    // series suffix: "Title (Series, Book 1)", "Title - Series 1", "Title: Series #1"
+    // series suffix: "Title (Series, Book 1)", "Title - Series 1", "Title: Series #1", "Title [Series II]"
     const suffix = new RegExp(String.raw`${SEP}${n}${SEP}(?:${NUMBER})?${SEP}$`, 'i')
-    for (const t of [title, stripNumbers(title)]) {
+    for (const t of bases.flatMap((b) => [b, stripNumbers(b)])) {
       const p = t.replace(prefix, '')
       if (p !== t) add(stripNumbers(p))
       const s = t.replace(suffix, '')
@@ -121,20 +215,38 @@ function titleVariants(title, seriesNames) {
 }
 
 /**
- * Title component: the best of plain clean titles and "title: subtitle" on both sides, over the item title variants.
+ * A title that only names the series and the book number ("Zodiac Academy 2", "Red Rising, Book 5").
+ */
+function isSeriesNumberTitle(title, seriesNames) {
+  if (!titleNumbers(title).length) return false
+  return seriesNames.some((name) => {
+    if (!name || name.length < 3) return false
+    const re = new RegExp(String.raw`^${SEP}${escapeRe(name.trim())}${SEP}(?:${NUMBER})${SEP}$`, 'i')
+    return re.test(String(title))
+  })
+}
+
+/**
+ * Title component: the best of plain clean titles and "title: subtitle" on both sides, over the variants of the
+ * item's title and of its other local titles (folder, album tag). A candidate titled with only its series and number
+ * ("Zodiac Academy 2", subtitle "Ruthless Fae: An Academy Bully Romance") is compared by its subtitle as well.
  */
 function titleScore(item, candidate) {
   if (!item.title || !candidate.title) return null
   const seriesNames = [...item.series.map((s) => s.name), ...(Array.isArray(candidate.series) ? candidate.series.map((s) => s?.series) : [])].filter((s) => typeof s === 'string')
-  const candPlain = cleanTitleForCompares(candidate.title)
+  const candPlains = [cleanTitleForCompares(candidate.title)]
+  if (candidate.subtitle && isSeriesNumberTitle(candidate.title, seriesNames)) candPlains.push(cleanTitleForCompares(candidate.subtitle))
   const candFull = cleanTitleForCompares(candidate.subtitle ? `${candidate.title}: ${candidate.subtitle}` : candidate.title, true)
   let best = 0
-  for (const variant of titleVariants(item.title, seriesNames)) {
-    const plain = cleanTitleForCompares(variant)
-    const full = cleanTitleForCompares(item.subtitle ? `${variant}: ${item.subtitle}` : variant, true)
-    if (plain && candPlain) best = Math.max(best, levenshteinSimilarity(plain, candPlain))
-    if (full && candFull) best = Math.max(best, levenshteinSimilarity(full, candFull))
-    if (best === 1) break
+  for (const [i, source] of [item.title, ...(item.altTitles || [])].entries()) {
+    for (const variant of titleVariants(source, seriesNames)) {
+      const plain = cleanTitleForCompares(variant)
+      // the subtitle belongs to the metadata title only
+      const full = cleanTitleForCompares(i === 0 && item.subtitle ? `${variant}: ${item.subtitle}` : variant, true)
+      for (const candPlain of candPlains) if (plain && candPlain) best = Math.max(best, levenshteinSimilarity(plain, candPlain))
+      if (full && candFull) best = Math.max(best, levenshteinSimilarity(full, candFull))
+      if (best === 1) return best
+    }
   }
   return best
 }
@@ -148,6 +260,74 @@ function namesScore(itemNames, candidateValue) {
   if (!mine.length || !theirs.length) return null
   const scores = mine.map((a) => Math.max(...theirs.map((b) => levenshteinSimilarity(a, b))))
   return scores.reduce((s, v) => s + v, 0) / scores.length
+}
+
+/** how close a name must be to a candidate's author or narrator to count as that credit */
+const CREDIT_MIN_SIMILARITY = 0.85
+
+/** a role after a name: "E. Madison Shimoda - translator", "Amy Sherman-Palladino - foreword" */
+const ROLE_SUFFIX = /\s*(?:[-–—:,]\s*|\s\()(?:foreword|forward|translator|translated by|traducteur|traductrice|editor|edited by|introduction|intro|afterword|contributor|illustrator|adapter|adaptation|preface|epilogue)\b[^,]*?\)?\s*$/i
+
+/** a name without a role suffix, for comparing */
+const withoutRole = (name) => String(name).replace(ROLE_SUFFIX, '').trim()
+
+/**
+ * Names in one credit field: "Nick Medina/Elva Guerra", "Kate Morton - Claire Foy" are two people.
+ */
+function splitCredits(names) {
+  return names
+    .map(withoutRole)
+    .flatMap((n) => String(n).split(/\s*[/;&]\s*|\s+[-–—]\s+/))
+    .map((n) => n.trim())
+    .filter(Boolean)
+}
+
+/**
+ * Not a person: a stray initial ("C" of a cut-off tag), or the book's own title or series name in an author field
+ * ("The Glass Castle" by "The Glass Castle", "A Memory of Light" by "The Wheel of Time").
+ */
+function isNotAName(name, item) {
+  const clean = cleanAuthorForCompares(name)
+  if ((clean.match(/\p{L}/gu) || []).length < 2) return true
+  const titles = [item.title, ...item.series.map((s) => s.name)].map((t) => cleanTitleForCompares(t)).filter(Boolean)
+  const asTitle = cleanTitleForCompares(name)
+  return titles.some((t) => levenshteinSimilarity(asTitle, t) >= 0.9)
+}
+
+/**
+ * Author and narrator components with the credits sorted out against the candidate: a name in the item's author field
+ * that is one of the candidate's narrators (and not one of its authors) is a narrator credit, and a name in the item's
+ * narrator field that is one of its authors (and not a narrator) is an author credit (fields swapped). When the
+ * author field holds no author at all (only narrators, the title or the series), the item's other local author records
+ * are compared instead; of the records that name an author, the best one counts.
+ *
+ * @returns {{author: number|null, narrator: number|null}}
+ */
+function creditScores(item, candidate) {
+  const candAuthorNames = splitNames(candidate.author).map(withoutRole).filter(Boolean)
+  const candNarratorNames = splitNames(candidate.narrator).map(withoutRole).filter(Boolean)
+  const candAuthors = candAuthorNames.map(cleanAuthorForCompares).filter(Boolean)
+  const candNarrators = candNarratorNames.map(cleanAuthorForCompares).filter(Boolean)
+  const best = (name, list) => (list.length ? Math.max(...list.map((c) => levenshteinSimilarity(cleanAuthorForCompares(name), c))) : 0)
+  const isNarratorCredit = (n) => best(n, candNarrators) >= CREDIT_MIN_SIMILARITY && best(n, candNarrators) > best(n, candAuthors)
+  const isAuthorCredit = (n) => best(n, candAuthors) >= CREDIT_MIN_SIMILARITY && best(n, candAuthors) > best(n, candNarrators)
+  // a name the candidate has as its author is a name, whatever else the item calls it (a series named after the author)
+  const isName = (n) => best(n, candAuthors) >= CREDIT_MIN_SIMILARITY || !isNotAName(n, item)
+
+  let author = null
+  let movedToNarrators = []
+  for (const [i, source] of [item.authors, ...(item.altAuthors || [])].entries()) {
+    const names = splitCredits(source).filter(isName)
+    if (i === 0) movedToNarrators = names.filter(isNarratorCredit)
+    const authors = names.filter((n) => !isNarratorCredit(n))
+    if (!authors.length) continue
+    const s = namesScore(authors, candAuthorNames)
+    if (s !== null && (author === null || s > author)) author = s
+    // the book's own author field decides when it names an author
+    if (i === 0 && author !== null) break
+  }
+  const narrators = [...splitCredits(item.narrators).filter((n) => !isAuthorCredit(n)), ...movedToNarrators]
+  return { author, narrator: namesScore(narrators, candNarratorNames) }
 }
 
 /**
@@ -228,9 +408,8 @@ const round2 = (v) => (v === null ? null : Math.round(v * 100) / 100)
  */
 function scoreCandidate(item, candidate) {
   const title = titleScore(item, candidate)
-  const author = namesScore(item.authors, candidate.author)
+  const { author, narrator } = creditScores(item, candidate)
   const { score: duration, diffPct } = durationScore(item, candidate)
-  const narrator = namesScore(item.narrators, candidate.narrator)
   const series = seriesScore(item, candidate)
   const components = { title, author, duration, narrator, series }
 
@@ -279,11 +458,12 @@ function scoreCandidate(item, candidate) {
  * @param {ScoringItem} item
  * @param {Object[]} candidates - search results in search order
  * @param {number} minConfidence - integer percent
+ * @param {number} [maxCandidates] - candidates scored (a pooled search scores more)
  * @returns {{result: 'matched'|'needs-review', reason: string|null, confidence: number|null, asin: string|null, candidate: Object|null, candidates: Object[]}}
  *   `candidate` is the search result to apply; `candidates` the top scores for the UI
  */
-function pickMatch(item, candidates, minConfidence) {
-  const pool = (Array.isArray(candidates) ? candidates : []).filter((c) => c && typeof c === 'object').slice(0, MAX_CANDIDATES)
+function pickMatch(item, candidates, minConfidence, maxCandidates = MAX_CANDIDATES) {
+  const pool = (Array.isArray(candidates) ? candidates : []).filter((c) => c && typeof c === 'object').slice(0, maxCandidates)
   const scored = pool.map((c, i) => ({ score: scoreCandidate(item, c), source: c, order: i })).filter((s) => s.score.asin)
   // best first; ties keep the search order (closest duration)
   scored.sort((a, b) => b.score.confidence - a.score.confidence || a.order - b.order)
@@ -394,6 +574,51 @@ function searchTitleFor(item) {
   // "Book 3 - Title", "03. Title"
   t = t.replace(/^\s*(?:book|bk|vol|volume)?\.?\s*#?\d{1,3}(?:\.\d+)?\s*[-–—.:)]+\s*/i, '').trim()
   return /[a-z0-9]/i.test(t) ? t : original
+}
+
+/** Further title + author searches when the first one finds no confident match */
+const MAX_EXTRA_SEARCHES = 8
+/** Keyword searches ("title author", typo tolerant) when no title search finds anything */
+const MAX_KEYWORD_SEARCHES = 2
+
+/**
+ * A title for a search without the decorations a search engine stumbles on: bracketed tags, a repeated article, a
+ * leading book number, a short all-caps series code ("ZA - ", "HP07: "). The scorer still compares the full title.
+ */
+function tidySearchTitle(title) {
+  const t = String(title || '')
+    .replace(/\s*\[[^\]]*\]\s*/g, ' ')
+    .replace(REPEATED_WORD, '$1')
+    .replace(/^\s*[A-Z]{2,5}\s*\d{0,3}\s*(?::|\s[-–—])\s*(?=\S)/, '')
+    .replace(/^\s*\d{1,3}\s+(?=[a-z])/i, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return searchTitleFor({ title: t })
+}
+
+/**
+ * The title + author searches to try after the first one (searchTitleFor + the author field) found no confident
+ * match: tidied titles and the other local titles, with the author field's names, the other local author records and
+ * the narrators (swapped fields). Pairs that change less come first.
+ *
+ * @param {ScoringItem} item
+ * @returns {{searches: {title: string, author: string}[], titles: string[], authors: string[]}}
+ */
+function searchQueriesFor(item) {
+  const firstTitle = searchTitleFor(item)
+  const firstAuthor = item.authors.join(', ')
+  const titles = uniqueStrings([tidySearchTitle(item.title), firstTitle, ...(item.altTitles || []).map(tidySearchTitle)]).filter((t) => /[a-z]{2,}/i.test(t))
+  const realNames = (names) => splitCredits(names).filter((n) => !isNotAName(n, item))
+  const authors = uniqueStrings([firstAuthor, realNames(item.authors).join(', '), ...realNames(item.authors), ...(item.altAuthors || []).map((names) => realNames(names).join(', ')), ...realNames(item.narrators)])
+  const pairs = []
+  for (const [ti, title] of titles.entries()) {
+    for (const [ai, author] of authors.entries()) {
+      if (title === firstTitle && author === firstAuthor) continue
+      pairs.push({ title, author, rank: ti + ai })
+    }
+  }
+  pairs.sort((a, b) => a.rank - b.rank)
+  return { searches: pairs.slice(0, MAX_EXTRA_SEARCHES).map(({ title, author }) => ({ title, author })), titles, authors }
 }
 
 /**
@@ -554,7 +779,12 @@ module.exports = {
   MAX_CANDIDATES,
   KEEP_CANDIDATES,
   AMBIGUOUS_POINTS,
+  MAX_EXTRA_SEARCHES,
+  MAX_KEYWORD_SEARCHES,
   itemForScoring,
+  localMetadataSources,
+  searchQueriesFor,
+  tidySearchTitle,
   titleVariants,
   titleNumbers,
   scoreCandidate,

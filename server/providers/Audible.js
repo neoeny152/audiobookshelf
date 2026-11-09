@@ -206,30 +206,58 @@ class Audible {
     }
 
     if (!items.length) {
-      const queryObj = {
-        num_results: '10',
-        products_sort_by: 'Relevance',
-        title: title
-      }
+      const queryObj = { title: title }
       if (author) queryObj.author = author
-      const queryString = new URLSearchParams(queryObj).toString()
-      const tld = region ? this.regionMap[region] : '.com'
-      const url = `https://api.audible${tld}/1.0/catalog/products?${queryString}`
-      Logger.debug(`[Audible] Search url: ${url}`)
-      items = await axios
-        .get(url, {
-          timeout
-        })
-        .then((res) => {
-          if (!res?.data?.products) return []
-          return Promise.all(res.data.products.map((result) => this.asinSearch(result.asin, region, timeout)))
-        })
-        .catch((error) => {
-          Logger.error('[Audible] query search error', error.message)
-          return []
-        })
+      items = await this.productSearch(queryObj, region, timeout)
     }
     return items.filter(Boolean).map((item) => this.cleanResult(item)) || []
+  }
+
+  /**
+   * Catalog search, each product looked up on audnexus.
+   *
+   * @param {Object} query - title/author or keywords
+   * @param {string} region
+   * @param {number} timeout
+   * @returns {Promise<Object[]>} raw audnexus books
+   */
+  productSearch(query, region, timeout = this.#responseTimeout) {
+    const queryString = new URLSearchParams({ num_results: '10', products_sort_by: 'Relevance', ...query }).toString()
+    const tld = region ? this.regionMap[region] : '.com'
+    const url = `https://api.audible${tld}/1.0/catalog/products?${queryString}`
+    Logger.debug(`[Audible] Search url: ${url}`)
+    return axios
+      .get(url, {
+        timeout
+      })
+      .then((res) => {
+        if (!res?.data?.products) return []
+        return Promise.all(res.data.products.map((result) => this.asinSearch(result.asin, region, timeout)))
+      })
+      .catch((error) => {
+        Logger.error('[Audible] query search error', error.message)
+        return []
+      })
+  }
+
+  /**
+   * Fork (auto pipeline): a keyword search ("title author"). Unlike the title search, Audible's keyword search finds
+   * a book whose title is misspelled in the tags ("The Posession of Alba Diaz").
+   *
+   * @param {string} keywords
+   * @param {string} region
+   * @param {number} [timeout]
+   * @returns {Promise<Object[]>} cleaned results
+   */
+  async searchKeywords(keywords, region, timeout = this.#responseTimeout) {
+    if (region && !this.regionMap[region]) {
+      Logger.error(`[Audible] searchKeywords: Invalid region ${region}`)
+      region = ''
+    }
+    if (typeof keywords !== 'string' || !keywords.trim()) return []
+    if (!timeout || isNaN(timeout)) timeout = this.#responseTimeout
+    const items = await this.productSearch({ keywords: keywords.trim().substring(0, 500) }, region, timeout)
+    return items.filter(Boolean).map((item) => this.cleanResult(item))
   }
 }
 

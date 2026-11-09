@@ -117,13 +117,13 @@ describe('AutoPipelineManager', () => {
     return dir
   }
 
-  async function createItem({ title = 'Dungeon Crawler Carl', asin = null, chapters, dir = itemDir, ebook = false, narrators = ['Jeff Hays'], locale = null, subtitle = null } = {}) {
-    const audioFiles = audioFilesFor(dir, 1000, locale ? { tagAudibleLocale: locale } : {})
+  async function createItem({ title = 'Dungeon Crawler Carl', asin = null, chapters, dir = itemDir, ebook = false, narrators = ['Jeff Hays'], locale = null, subtitle = null, author = 'Matt Dinniman', relPath = null, metaTags = {} } = {}) {
+    const audioFiles = audioFilesFor(dir, 1000, { ...metaTags, ...(locale ? { tagAudibleLocale: locale } : {}) })
     const book = await Database.bookModel.create({ title, subtitle, asin, audioFiles, tags: [], narrators, genres: [], chapters: chapters || scannerChapters(), duration: T, ebookFile: ebook ? { ino: 'ebook', metadata: { filename: 'b.epub', path: `${dir}/b.epub` }, ebookFormat: 'epub' } : null })
     const libraryFiles = audioFiles.map((af) => ({ ino: af.ino, fileType: 'audio', isSupplementary: null, metadata: af.metadata }))
-    const li = await Database.libraryItemModel.create({ title, libraryFiles, mediaId: book.id, mediaType: 'book', libraryId, libraryFolderId: folderId, path: dir.replace(/\\/g, '/'), relPath: Path.basename(dir), isFile: false, isMissing: false })
-    const author = await Database.authorModel.create({ name: 'Matt Dinniman', libraryId })
-    await Database.bookAuthorModel.create({ bookId: book.id, authorId: author.id })
+    const li = await Database.libraryItemModel.create({ title, libraryFiles, mediaId: book.id, mediaType: 'book', libraryId, libraryFolderId: folderId, path: dir.replace(/\\/g, '/'), relPath: relPath || Path.basename(dir), isFile: false, isMissing: false })
+    const authorRow = await Database.authorModel.create({ name: author, libraryId })
+    await Database.bookAuthorModel.create({ bookId: book.id, authorId: authorRow.id })
     return li.id
   }
 
@@ -723,6 +723,60 @@ describe('AutoPipelineManager', () => {
       expect(state.match.candidates[0]).to.include({ path: 'title-search', region: 'us' })
       expect((await getItem(id)).media.asin).to.equal('B0BOGUS001')
       expect(bookFinder.findChapters.called).to.equal(false)
+      expect(events('item_updated')).to.have.length(0)
+    })
+
+    it('a confident first title search runs no further searches', async () => {
+      bookFinder.searchAudibleKeywords = sinon.spy(async () => [])
+      const id = await createItem()
+      await setLibrarySettings({ autoEpub: false })
+      await addItems([id])
+      await runAll()
+      expect(stateOf(id).match).to.include({ result: 'matched', asin: ASIN })
+      expect(bookFinder.search.callCount).to.equal(1)
+      expect(bookFinder.searchAudibleKeywords.called).to.equal(false)
+    })
+
+    it('noisy tags (a series code in the title, the narrator as author): further searches with the tidied title and the folder author find the book', async () => {
+      // like "HP07: Harry Potter And The Deathly Hallows" by "Stephen Fry" in J. K. Rowling/...: Audible finds nothing for the tags
+      bookFinder.search = sinon.spy(async (li, provider, title, author) => (title === 'Dungeon Crawler Carl' && author === 'Matt Dinniman' ? [candidate()] : []))
+      const id = await createItem({ title: 'DCC01: Dungeon Crawler Carl', author: 'Jeff Hays', relPath: 'Matt Dinniman/Dungeon Crawler Carl/DCC01 - Dungeon Crawler Carl/dcc' })
+      await setLibrarySettings({ autoEpub: false })
+      await addItems([id])
+      await runAll()
+      const state = stateOf(id)
+      expect(bookFinder.search.firstCall.args.slice(2, 4)).to.deep.equal(['DCC01: Dungeon Crawler Carl', 'Jeff Hays'])
+      expect(state.match).to.include({ result: 'matched', asin: ASIN, path: 'title-search', applied: true })
+      expect(state.match.confidence).to.be.at.least(95)
+      expect(state.match.paths[0].searches).to.be.at.least(1)
+      expect((await getItem(id)).media.asin).to.equal(ASIN)
+      expect(bookFinder.findChapters.calledOnceWith(ASIN, 'us')).to.equal(true)
+    })
+
+    it('a misspelled title no title search finds is found by a keyword search', async () => {
+      bookFinder.search = sinon.spy(async () => [])
+      bookFinder.searchAudibleKeywords = sinon.spy(async (li, provider, keywords) => (keywords === 'Dungeon Crawlr Carl Matt Dinniman' ? [candidate()] : []))
+      const id = await createItem({ title: 'Dungeon Crawlr Carl' })
+      await setLibrarySettings({ autoEpub: false })
+      await addItems([id])
+      await runAll()
+      expect(bookFinder.searchAudibleKeywords.firstCall.args.slice(1)).to.deep.equal(['audible', 'Dungeon Crawlr Carl Matt Dinniman'])
+      expect(stateOf(id).match).to.include({ result: 'matched', asin: ASIN })
+    })
+
+    it('further searches that find only other books leave the book for review and write nothing', async () => {
+      bookFinder.search = sinon.spy(async (li, provider, title, author) => (author === 'Matt Dinniman' && title !== 'DCC01: Dungeon Crawler Carl' ? [candidate({ title: 'Another Book', asin: 'B0WRONG002' })] : []))
+      bookFinder.searchAudibleKeywords = sinon.spy(async () => [])
+      const id = await createItem({ title: 'DCC01: Dungeon Crawler Carl', author: 'Jeff Hays', relPath: 'Matt Dinniman/dcc' })
+      await addItems([id])
+      await runAll()
+      const state = stateOf(id)
+      expect(state).to.include({ status: 'needs-review', reason: 'match: low-confidence' })
+      expect(state.match.candidates.map((c) => c.asin)).to.deep.equal(['B0WRONG002'])
+      // results were found, so no keyword search
+      expect(bookFinder.searchAudibleKeywords.called).to.equal(false)
+      expect(bookFinder.search.callCount).to.be.at.most(1 + 1 + 8)
+      expect((await getItem(id)).media.asin).to.equal(null)
       expect(events('item_updated')).to.have.length(0)
     })
 

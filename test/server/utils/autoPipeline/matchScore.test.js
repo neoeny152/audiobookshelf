@@ -210,7 +210,11 @@ describe('autoPipeline matchScore', () => {
         language: 'eng'
       }
     }
-    expect(itemForScoring(li)).to.deep.equal({ title: 'Black Ice', subtitle: '', authors: ['A. Writer'], narrators: ['Jo Reader'], durationSec: 3600, series: [{ name: 'Ice', sequence: '3' }], language: 'english' })
+    expect(itemForScoring(li)).to.deep.equal({ title: 'Black Ice', subtitle: '', authors: ['A. Writer'], narrators: ['Jo Reader'], durationSec: 3600, series: [{ name: 'Ice', sequence: '3' }], language: 'english', altTitles: [], altAuthors: [] })
+    // with a folder and tags: the other local records of the title and authors
+    const placed = itemForScoring({ ...li, relPath: 'A. Writer/Ice/Book 3 - Black Ice', media: { ...li.media, includedAudioFiles: [{ metaTags: { tagAlbum: 'Black Ice (Ice #3)', tagAlbumArtist: 'A. Writer', tagArtist: 'Jo Reader' } }] } })
+    expect(placed.altTitles).to.deep.equal(['Black Ice', 'Black Ice (Ice #3)'])
+    expect(placed.altAuthors).to.deep.equal([['A. Writer'], ['Jo Reader']])
   })
 
   it('itemForScoring uses the measured length of MP3s without a seek header', () => {
@@ -282,6 +286,163 @@ describe('autoPipeline matchScore fallbacks', () => {
     expect(isOtherBook(scoreCandidate(dcc, candidate({ title: 'A Totally Different Story' })))).to.equal(false)
     // the right title by another author is not "another book" either: it is scored and goes to review
     expect(isOtherBook(scoreCandidate(dcc, candidate({ author: 'Somebody Else' })))).to.equal(false)
+  })
+})
+
+// Real library items whose tags are noisy (lab Full Library, 2026-11-08): the match must see through the noise, and
+// must not let the noise make another book look like this one.
+describe('autoPipeline matchScore noisy local metadata', () => {
+  const { localMetadataSources, searchQueriesFor, tidySearchTitle } = require('../../../../server/utils/autoPipeline/matchScore')
+
+  function libraryItem({ title, authors = [], narrators = [], series = [], duration, relPath = 'x', isFile = false, tags = {} }) {
+    return { relPath, isFile, media: { title, subtitle: null, authors: authors.map((name) => ({ name })), narrators, duration, series: series.map(([name, sequence]) => ({ name, bookSeries: { sequence } })), includedAudioFiles: [{ metaTags: tags }] } }
+  }
+  const hp7 = () =>
+    itemForScoring(
+      libraryItem({
+        title: 'HP07: Harry Potter And The Deathly Hallows',
+        authors: ['Stephen Fry'],
+        narrators: ['J.K. Rowling'],
+        series: [['J K Rowling - Harry Potter 1-7 Unabridged Audiobooks Narrated by Stephen Fry', null]],
+        duration: 86494,
+        relPath: 'J. K. Rowling/Harry Potter Series/J K Rowling - Harry Potter 1-7 Unabridged Audiobooks Narrated by Stephen Fry/7 HARRY POTTER AND THE DEATHLY HALLOWS',
+        tags: { tagArtist: 'Stephen Fry', tagComposer: 'J.K. Rowling', tagAlbum: 'HP07: Harry Potter And The Deathly Hallows' }
+      })
+    )
+  const fry7 = (o = {}) => ({ title: 'Harry Potter and the Deathly Hallows (Narrated by Stephen Fry)', subtitle: null, author: 'J.K. Rowling', narrator: 'Stephen Fry', duration: 1439, series: [{ series: 'Harry Potter (Narrated by Stephen Fry)', sequence: '7' }], asin: 'B0D1CWTPYD', ...o })
+  const ynkCandidate = { title: "You'll Never Know", author: 'Caleb Stephens', narrator: 'Danny Montooth, Brittany Pressley, Adam Verner', duration: 584, asin: 'B0FL851H9J' }
+
+  it('localMetadataSources reads the folder layout as the scanner does, plus the album and artist tags', () => {
+    const src = localMetadataSources(libraryItem({ title: 'The Glass Castle', authors: ['The Glass Castle'], relPath: 'Jeannette Walls/The Glass Castle', tags: { tagAlbumArtist: 'Jeannette Walls', tagAlbum: 'The Glass Castle' } }))
+    expect(src.altTitles).to.deep.equal(['The Glass Castle'])
+    expect(src.altAuthors).to.deep.equal([['Jeannette Walls']])
+    // a deep layout: the top folder too
+    expect(hp7().altAuthors).to.deep.include(['J. K. Rowling'])
+    // a single folder is the title, not an author; a single file has no folder
+    expect(localMetadataSources(libraryItem({ title: 'Big Swiss', relPath: 'Jen Beagin' }))).to.deep.equal({ altTitles: ['Jen Beagin'], altAuthors: [] })
+    expect(localMetadataSources(libraryItem({ title: 'Book', relPath: 'Book.m4b', isFile: true })).altTitles).to.deep.equal([])
+  })
+
+  it('titleVariants: bracketed tags, roman numbered series, series codes, leading book numbers, a repeated article', () => {
+    expect(titleVariants('Golden Son [Red Rising II]', ['Red Rising'])).to.include('Golden Son')
+    expect(titleVariants('I Will Break You [Pen Pals Duet, bk 1] (Unabridged)', [])).to.include('I Will Break You (Unabridged)')
+    expect(titleVariants('ZA - Ruthless Fae', ['Zodiac Academy'])).to.include('Ruthless Fae')
+    expect(titleVariants('HP07: Harry Potter And The Deathly Hallows', ['Harry Potter (Narrated by Stephen Fry)'])).to.include('Harry Potter And The Deathly Hallows')
+    expect(titleVariants('14 A Memory of Light', ['The Wheel of Time'])).to.include('A Memory of Light')
+    expect(titleVariants('The The 4 Disciplines of Execution', [])).to.include('The 4 Disciplines of Execution')
+    // a code that is not the initials of a series stays
+    expect(titleVariants('ZA - Ruthless Fae', ['Ruthless Boys of the Zodiac'])).to.not.include('Ruthless Fae')
+    // a doubled word that is not an article stays
+    expect(titleVariants('Bora Bora', [])).to.deep.equal(['Bora Bora'])
+  })
+
+  it('narrator as author, title as author and series as author: the real author is found in the other local records', () => {
+    // HP: author and narrator fields swapped, the author only in the top folder
+    const s = scoreCandidate(hp7(), fry7())
+    expect(s.components).to.include({ title: 1, author: 1, narrator: 1 })
+    expect(s.confidence).to.be.at.least(95)
+    // The Glass Castle by "The Glass Castle"; the folder names Jeannette Walls
+    const glass = itemForScoring(libraryItem({ title: 'The Glass Castle', authors: ['The Glass Castle'], duration: 625 * 60, relPath: 'Jeannette Walls/The Glass Castle' }))
+    expect(scoreCandidate(glass, { title: 'The Glass Castle', subtitle: 'A Memoir', author: 'Jeannette Walls', narrator: 'Jeannette Walls', duration: 625, asin: 'B0043WI3N2' }).components.author).to.equal(1)
+    // 14 A Memory of Light by "The Wheel of Time" (the series)
+    const amol = itemForScoring(libraryItem({ title: '14 A Memory of Light', authors: ['The Wheel of Time'], narrators: ['Kate Reading', 'Michael Kramer'], series: [['The Wheel of Time', null]], duration: 150471, relPath: 'Robert Jordan/The Wheel Of Time' }))
+    const ms = scoreCandidate(amol, { title: 'A Memory of Light', subtitle: 'Book Fourteen of The Wheel of Time', author: 'Robert Jordan, Brandon Sanderson', narrator: 'Michael Kramer, Kate Reading', duration: 2507, series: [{ series: 'The Wheel of Time', sequence: '14' }], asin: 'B009OJXEOW' })
+    expect(ms.components).to.include({ title: 1, author: 1, narrator: 1 })
+    expect(ms.caps).to.deep.equal([])
+  })
+
+  it('narrators and stray initials in the author field are not counted as authors', () => {
+    // "Jen Beagin, Rebecca Lowman, C" (narrator + a cut-off name)
+    const swiss = itemForScoring(libraryItem({ title: 'Big Swiss', authors: ['Jen Beagin', 'Rebecca Lowman', 'C'], duration: 40565, relPath: 'Jen Beagin' }))
+    const s = scoreCandidate(swiss, { title: 'Big Swiss', subtitle: 'A Novel', author: 'Jen Beagin', narrator: 'Rebecca Lowman, Carlotta Brentan, Stephen Graybill, Joy Osmanski, Matt Pittenger', duration: 676, asin: 'B09WT4RNTV' })
+    expect(s.components).to.include({ author: 1, narrator: 1 })
+    expect(s.confidence).to.be.at.least(95)
+    // "Nick Medina/Elva Guerra", "Kate Morton - Claire Foy": two people in one name
+    const sisters = itemForScoring(libraryItem({ title: 'Sisters of the Lost Nation', authors: ['Nick Medina/Elva Guerra'], narrators: ['Elva Guerra'], duration: 34390 }))
+    expect(scoreCandidate(sisters, { title: 'Sisters of the Lost Nation', author: 'Nick Medina', narrator: 'Elva Guerra, Nick Medina', duration: 573, asin: 'B0B8TF3155' }).components.author).to.equal(1)
+    const home = itemForScoring(libraryItem({ title: 'Homecoming', authors: ['Kate Morton - Claire Foy'], narrators: ['Claire Foy'], duration: 63521 }))
+    expect(scoreCandidate(home, { title: 'Homecoming', author: 'Kate Morton', narrator: 'Claire Foy', duration: 1058, asin: 'B0BWS9HPJQ' }).confidence).to.equal(100)
+    // a role after a name is not another person
+    const gilmore = itemForScoring(libraryItem({ title: 'The Third Gilmore Girl', authors: ['Kelly Bishop', 'Amy Sherman-Palladino - foreword'], narrators: ['Kelly Bishop'], duration: 300 * 60 }))
+    expect(scoreCandidate(gilmore, { title: 'The Third Gilmore Girl', author: 'Kelly Bishop, Amy Sherman-Palladino - introduction', narrator: 'Kelly Bishop', duration: 300, asin: 'B0CWJ2G1FS' }).components.author).to.equal(1)
+  })
+
+  it('a candidate titled with only its series and number is compared by its subtitle', () => {
+    const fae = itemForScoring(libraryItem({ title: 'ZA - Ruthless Fae', authors: ['Caroline Peckham', 'Susanne Valenti'], duration: 57039 }))
+    const s = scoreCandidate(fae, { title: 'Zodiac Academy 2', subtitle: 'Ruthless Fae: An Academy Bully Romance', author: 'Caroline Peckham, Susanne Valenti', narrator: 'Bridget Bordeaux, Jake Bordeaux', duration: 950, series: [{ series: 'Zodiac Academy', sequence: '2' }], asin: 'B097S6SD3C' })
+    expect(s.components.title).to.equal(1)
+    expect(s.confidence).to.be.at.least(95)
+  })
+
+  it('the folder title counts when the metadata title only names the series and number', () => {
+    const rr5 = itemForScoring(libraryItem({ title: 'Red Rising, Book 5', authors: ['Pierce Brown'], duration: 122321, relPath: 'Pirece Brown/Dark Age' }))
+    const s = scoreCandidate(rr5, { title: 'Dark Age', author: 'Pierce Brown', narrator: 'Tim Gerard Reynolds', duration: 2038, series: [{ series: 'Red Rising', sequence: '5' }], asin: '1980000174' })
+    expect(s.components.title).to.equal(1)
+    expect(s.confidence).to.be.at.least(95)
+  })
+
+  describe('negative: the noise handling does not make another book match', () => {
+    it('the author field naming only a narrator, with no other author record, is no author evidence (capped at 80)', () => {
+      const ynk = itemForScoring(libraryItem({ title: "You'll Never Know", authors: ['Adam Verner'], duration: 34649 }))
+      const s = scoreCandidate(ynk, ynkCandidate)
+      expect(s.components.author).to.equal(null)
+      expect(s.caps).to.include('evidence')
+      expect(s.confidence).to.be.at.most(80)
+      // the album artist tag names him: then it is a match
+      const tagged = itemForScoring(libraryItem({ title: "You'll Never Know", authors: ['Adam Verner'], duration: 34649, relPath: "Caleb Stephens/You'll Never Know", tags: { tagAlbumArtist: 'Caleb Stephens', tagArtist: 'Adam Verner' } }))
+      expect(scoreCandidate(tagged, ynkCandidate).confidence).to.be.at.least(95)
+    })
+
+    it('a folder author does not override a real author in the metadata', () => {
+      const it1 = itemForScoring(libraryItem({ title: 'Morning Star', authors: ['Somebody Else'], duration: 1310 * 60, relPath: 'Pierce Brown/Morning Star' }))
+      const s = scoreCandidate(it1, { title: 'Morning Star', author: 'Pierce Brown', narrator: 'Tim Gerard Reynolds', duration: 1310, asin: 'B019NMZ6FE' })
+      expect(s.caps).to.include('author')
+      expect(s.confidence).to.be.at.most(60)
+    })
+
+    it('another book of the series stays capped: a leading number or series code the candidate does not have', () => {
+      // "14 A Memory of Light" against book 13 of the series
+      const amol = itemForScoring(libraryItem({ title: '14 A Memory of Light', authors: ['Robert Jordan'], series: [['The Wheel of Time', null]], duration: 2507 * 60 }))
+      const s = scoreCandidate(amol, { title: 'Towers of Midnight', author: 'Robert Jordan, Brandon Sanderson', duration: 2500, series: [{ series: 'The Wheel of Time', sequence: '13' }], asin: 'B0041KLC6M' })
+      expect(s.confidence).to.be.at.most(60)
+      // "HP07: ..." against book 6, whose title is close
+      const s6 = scoreCandidate(hp7(), fry7({ title: 'Harry Potter and the Half-Blood Prince (Narrated by Stephen Fry)', series: [{ series: 'Harry Potter (Narrated by Stephen Fry)', sequence: '6' }], asin: 'B0D1CWLB8H' }))
+      expect(s6.confidence).to.be.at.most(70)
+    })
+
+    it('an author field that is the title is not an author, but a real author named like a series is', () => {
+      const glass = itemForScoring(libraryItem({ title: 'The Glass Castle', authors: ['The Glass Castle'], duration: 625 * 60 }))
+      const s = scoreCandidate(glass, { title: 'The Glass Castle', author: 'Jeannette Walls', narrator: 'Jeannette Walls', duration: 625, asin: 'B0043WI3N2' })
+      expect(s.components.author).to.equal(null)
+      expect(s.confidence).to.be.at.most(80)
+      const brom = itemForScoring(libraryItem({ title: 'Slewfoot', authors: ['Brom'], narrators: ['Barrie Kreinik'], series: [['Brom', null]], duration: 700 * 60 }))
+      expect(scoreCandidate(brom, { title: 'Slewfoot', author: 'Brom', narrator: 'Barrie Kreinik', duration: 700, asin: '1250829925' }).confidence).to.equal(100)
+    })
+
+    it('a narrator named in the author field does not make a book by someone else match', () => {
+      // the same title and narrator, another author
+      const it1 = itemForScoring(libraryItem({ title: 'Homecoming', authors: ['Kate Morton - Claire Foy'], narrators: ['Claire Foy'], duration: 63521 }))
+      const s = scoreCandidate(it1, { title: 'Homecoming', author: 'Somebody Else', narrator: 'Claire Foy', duration: 1058, asin: 'B0OTHER001' })
+      expect(s.caps).to.include('author')
+    })
+  })
+
+  it('tidySearchTitle and searchQueriesFor: tidied titles, other local titles and authors, narrators last', () => {
+    expect(tidySearchTitle('HP07: Harry Potter And The Deathly Hallows')).to.equal('Harry Potter And The Deathly Hallows')
+    expect(tidySearchTitle('ZA - Ruthless Fae')).to.equal('Ruthless Fae')
+    expect(tidySearchTitle('The The 4 Disciplines of Execution')).to.equal('The 4 Disciplines of Execution')
+    expect(tidySearchTitle('14 A Memory of Light')).to.equal('A Memory of Light')
+    expect(tidySearchTitle('Golden Son [Red Rising II]')).to.equal('Golden Son')
+    const q = searchQueriesFor(hp7())
+    expect(q.titles[0]).to.equal('Harry Potter And The Deathly Hallows')
+    expect(q.authors).to.include.members(['Stephen Fry', 'J. K. Rowling', 'J.K. Rowling'])
+    expect(q.searches).to.deep.include({ title: 'Harry Potter And The Deathly Hallows', author: 'J. K. Rowling' })
+    expect(q.searches.length).to.be.at.most(8)
+    // the first search (searchTitleFor + the author field) is not repeated
+    expect(q.searches).to.not.deep.include({ title: searchTitleFor(hp7()), author: 'Stephen Fry' })
+    // an author field that is the title is not searched as an author
+    const glass = itemForScoring(libraryItem({ title: 'The Glass Castle', authors: ['The Glass Castle'], relPath: 'Jeannette Walls/The Glass Castle' }))
+    expect(searchQueriesFor(glass).searches).to.deep.equal([{ title: 'The Glass Castle', author: 'Jeannette Walls' }])
   })
 })
   describe('the same book with another runtime (Full Library cases, Audible US 2026-11)', () => {

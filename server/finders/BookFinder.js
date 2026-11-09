@@ -658,6 +658,30 @@ class BookFinder {
     return { region: found.region, book, tried: found.tried }
   }
 
+  /**
+   * Fork (auto pipeline): an Audible keyword search ("title author"), sorted like search() by how close the runtime is
+   * to the item's.
+   *
+   * @param {import('../models/LibraryItem')} libraryItem
+   * @param {string} provider - audible, audible.uk, ...
+   * @param {string} keywords
+   * @returns {Promise<Object[]>}
+   */
+  async searchAudibleKeywords(libraryItem, provider, keywords) {
+    if (!provider?.startsWith('audible')) return []
+    const region = provider.includes('.') ? provider.split('.').pop() : ''
+    const books = (await this.audible.searchKeywords(keywords, region, this.#providerResponseTimeout)) || []
+    for (const book of books) {
+      if (book.description) {
+        book.description = htmlSanitizer.sanitize(book.description)
+        book.descriptionPlain = htmlSanitizer.stripAllTags(book.description)
+      }
+    }
+    const minutes = libraryItem?.media?.duration ? (libraryItem.media.duration + getTotalDrift(libraryItem.media.includedAudioFiles).drift) / 60 : null
+    if (minutes) books.sort((a, b) => Math.abs((a.duration || Number.POSITIVE_INFINITY) - minutes) - Math.abs((b.duration || Number.POSITIVE_INFINITY) - minutes))
+    return books
+  }
+
   findChapters(asin, region) {
     return this.audnexus.getChaptersByASIN(asin, region)
   }
