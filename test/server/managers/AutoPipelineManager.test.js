@@ -20,6 +20,7 @@ const chapterSnapRunner = require('../../../server/utils/chapterSnapRunner')
 const AutoPipelineManager = require('../../../server/managers/AutoPipelineManager')
 const { defaultAutoPipelineSettings } = require('../../../server/utils/autoPipeline/settings')
 const chapterPlan = require('../../../server/utils/autoPipeline/chapterPlan')
+const chapterbotSpeech = require('../../../server/utils/chapterbotSpeech')
 
 const { AutoPipelineManager: ManagerClass } = AutoPipelineManager
 
@@ -1407,6 +1408,36 @@ describe('AutoPipelineManager', () => {
         expect(merged.proposedChapters[0].end).to.equal(headingAt[1] - 0.25)
         // without placements nothing moves (an analysis saved by an older server)
         expect(manager.mergeSpeech(snap, speech).chapters.map((c) => c.proposedStart)).to.deep.equal(snap.chapters.map((c) => c.proposedStart))
+      })
+
+      it("judges a section shorter than its after clip on its own speech (Margo's Got Money Troubles Dedication)", () => {
+        const ch = (index, title, start, end) => ({ index, id: index, title, originalStart: start, proposedStart: start, delta: 0, changed: false, pause: index ? { start: start - 3, end: start + 0.3, duration: 3.3 } : null, reason: index ? 'inside-pause' : 'first-chapter', confidence: 'high', trackIndex: 0, speech: null, end })
+        const snap = {
+          complete: true,
+          duration: 1800,
+          stats: { failedSegments: 0 },
+          chapters: [ch(0, 'Opening Credits', 0), ch(1, 'Dedication', 40.634), ch(2, 'Chapter One', 44.929), ch(3, 'Chapter Two', 1701.185)],
+          proposedChapters: [
+            { title: 'Opening Credits', start: 0, end: 40.634 },
+            { title: 'Dedication', start: 40.634, end: 44.929 },
+            { title: 'Chapter One', start: 44.929, end: 1701.185 },
+            { title: 'Chapter Two', start: 1701.185, end: 1800 }
+          ]
+        }
+        const verdict = (title, before, after) => ({ speech: chapterbotSpeech.assessSpeech(title, before, after), confidence: null })
+        const speech = {
+          1: verdict('Dedication', '', 'for you. Chapter 1 You are about to begin listening to a new book.'),
+          2: verdict('Chapter One', 'For you.', 'Chapter 1 You are about to begin listening to a new book and to be honest you are a little tense'),
+          3: verdict('Chapter Two', 'ice of reality splintering around us.', 'Chapter 2 Mark had two kids a four-year-old named Lizzie')
+        }
+        const before = chapterPlan.evaluatePolicy({ source: 'aligned', snap: { ...snap, chapters: snap.chapters.map((c) => ({ ...c, speech: speech[String(c.index)]?.speech || null })) } })
+        expect(before.failing).to.deep.equal([{ index: 1, why: ['heard-other-heading'] }])
+        const merged = manager.mergeSpeech(snap, speech)
+        expect(merged.chapters[1].speech).to.include({ after: 'for you.', heard: null, expected: false })
+        expect(merged.chapters[2].speech).to.include({ heard: 'Chapter 1', heading: true })
+        expect(chapterPlan.evaluatePolicy({ source: 'aligned', snap: merged })).to.include({ apply: true })
+        // the stored verdicts are left as the sidecar gave them
+        expect(speech['1'].speech.heard).to.equal('Chapter 1')
       })
     })
 

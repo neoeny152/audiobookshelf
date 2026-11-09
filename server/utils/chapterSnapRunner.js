@@ -3,6 +3,7 @@ const Logger = require('../Logger')
 const ffmpegHelpers = require('./ffmpegHelpers')
 const chapterSnap = require('./chapterSnap')
 const chapterReanchor = require('./chapterReanchor')
+const chapterbotSpeech = require('./chapterbotSpeech')
 
 /** ffmpeg processes per job */
 const POOL = Math.min(3, Math.max(1, Math.floor(os.cpus().length / 2)))
@@ -212,6 +213,11 @@ async function runSnap({ libraryItemId, timeline, T, chapters, itemChapters = []
     }
   }
   if (located.length) await placeLocated({ located, proposals, starts, timeline, T, options, detect, signal, deadlineMs: Math.max(5000, deadlineMs - (now() - startedAt)), pool, now })
+  // a section shorter than its after clip is judged on its own speech, not the next chapter's heading
+  if (verifiers.length) {
+    const cut = chapterbotSpeech.sectionSpeech(proposals.map((p) => ({ index: p.index, start: p.proposedStart, title: chapterSnap.resolveTitle(chapters[p.index]?.title, itemChapters, p.index), speech: p.speech })))
+    for (const p of proposals) if (cut.has(p.index)) p.speech = cut.get(p.index)
+  }
   // a start whose own heading opens the speech heard there is confirmed by it, as a located heading is
   const titleAt = (i) => chapterSnap.resolveTitle(chapters[i]?.title, itemChapters, i)
   for (const proposal of proposals) {

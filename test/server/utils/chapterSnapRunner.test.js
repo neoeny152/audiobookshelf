@@ -241,6 +241,25 @@ describe('chapterSnapRunner', () => {
     expect(result.chapters[2]).to.include({ proposedStart: 1502.75, confidence: 'high', speech: null })
   })
 
+  it("judges a section shorter than its after clip on its own speech, not the next chapter's heading", async () => {
+    const assess = require('../../../server/utils/chapterbotSpeech').assessSpeech
+    const verifier = {
+      verify: async () => [
+        { index: 1, speech: assess('Dedication', '', 'for you. Chapter 1 You are about to begin listening to a new book.') },
+        { index: 2, speech: assess('Chapter One', 'For you.', 'Chapter 1 You are about to begin listening to a new book and to be honest') }
+      ]
+    }
+    const short = [
+      { id: 0, title: 'Opening Credits', start: 0 },
+      { id: 1, title: 'Dedication', start: 1495 },
+      { id: 2, title: 'Chapter One', start: 1500 }
+    ]
+    const result = await run({ chapters: short, indexes: new Set([2]), verifiers: [verifier] })
+    expect(result.chapters.map((c) => c.proposedStart)).to.deep.equal([0, 1495, 1502.75])
+    expect(result.chapters[1].speech).to.include({ after: 'for you.', heard: null, expected: false, afterClip: 'for you. Chapter 1 You are about to begin listening to a new book.' })
+    expect(result.chapters[2].speech).to.include({ heard: 'Chapter 1', heading: true })
+  })
+
   it('accepts {verdicts, warnings} from a verifier and adds its warnings', async () => {
     const verifier = {
       verify: async () => ({
