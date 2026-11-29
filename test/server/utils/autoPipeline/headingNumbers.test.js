@@ -206,7 +206,9 @@ describe('headingNumbers', () => {
     it('The Housemaid Is Watching: the part heading first, then the chapter number; and 69 misheard for 59 between them', () => {
       const result = evaluate(housemaid())
       expect(result.failing).to.deep.equal([])
-      expect(result.headingsByNumber).to.deep.equal({ confirmed: 3, why: { 'heard-after-heading': 2, 'number-misheard': 1 } })
+      // the two part starts are confirmed by the speech check itself (the chapter heading heard behind the part heading,
+      // chapterbotSpeech.assessSpeech), so only the misheard number is left to the numbering
+      expect(result.headingsByNumber).to.deep.equal({ confirmed: 1, why: { 'number-misheard': 1 } })
     })
 
     it('a heading that is a title of the list is not skipped', () => {

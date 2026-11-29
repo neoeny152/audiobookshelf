@@ -244,7 +244,7 @@ describe('autoPipeline chapterPlan', () => {
       // Circe: "Chapter 2".."Chapter 27" heard at their own starts; "After 12." at chapter 12 (heading true, heard null)
       const own = (n) => snap(Array.from({ length: n }, (_, i) => ({ title: `Chapter ${i + 1}`, ...(i ? { speech: speech({ heard: i === 3 ? null : `Chapter ${i + 1}` }) } : {}) })))
       expect(plan.placeholderTitlesDiffer(own(6).chapters)).to.equal(false)
-      expect(plan.evaluatePolicy({ source: 'aligned', snap: own(6) })).to.deep.equal({ apply: true, blockers: [], failing: [], headingsUnspoken: null, spokenTitles: [] })
+      expect(plan.evaluatePolicy({ source: 'aligned', snap: own(6) })).to.deep.equal({ apply: true, blockers: [], failing: [], headingsUnspoken: null, headingsByNumber: null, spokenTitles: [] })
       // Conversations with Friends: "Part 2 Chapter 18" heard at "Chapter 18" (the heading is the title's)
       const part = own(6)
       part.chapters[4].speech = speech({ heard: 'Part 2' })
@@ -265,7 +265,7 @@ describe('autoPipeline chapterPlan', () => {
 
       it('Heartless Sky: an End Credits start placed from the headings around it (medium) opens with "This has been..."', () => {
         const result = plan.evaluatePolicy({ source: 'aligned', snap: book({ reason: 'aligned-to-headings', confidence: 'medium', speech: credits() }) })
-        expect(result).to.deep.equal({ apply: true, blockers: [], failing: [], headingsUnspoken: null, spokenTitles: [], creditsConfirmed: 1 })
+        expect(result).to.deep.equal({ apply: true, blockers: [], failing: [], headingsUnspoken: null, headingsByNumber: null, spokenTitles: [], creditsConfirmed: 1 })
       })
 
       it('The Island of Sea Women / a pauseless start: low or no confidence too (nothing is said between it and the credits)', () => {

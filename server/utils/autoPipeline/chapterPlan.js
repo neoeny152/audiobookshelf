@@ -865,7 +865,9 @@ function findPartStarts(chapters) {
     if (Number.isFinite(gap) && gap >= 0 && gap <= chapterbotSpeech.AFTER_SEC) out.set(c.index, 'part-shares-start')
   }
   const heardAtParts = parts.filter((p) => p.opens && !out.has(chapters[p.i].index))
-  if (heardAtParts.length >= PART_AS_CHAPTER_MIN_PARTS && heardAtParts.every((p) => p.opens === `Chapter ${p.n}`)) {
+  // the heading heard is the title of the next start: that start may be the one off, not a part read as a chapter
+  const neighbourTitle = (p) => headings[p.i + 1] === p.opens
+  if (heardAtParts.length >= PART_AS_CHAPTER_MIN_PARTS && heardAtParts.every((p) => p.opens === `Chapter ${p.n}` && !neighbourTitle(p))) {
     for (const p of heardAtParts) if (chapters[p.i].speech.heading !== true) out.set(chapters[p.i].index, 'part-read-as-chapter')
   }
 
@@ -875,8 +877,14 @@ function findPartStarts(chapters) {
   const atChapters = []
   chapters.forEach((c, i) => {
     if (!(c.index > 0 && ok(c) && headings[i] && /^Chapter \d+$/.test(headings[i]))) return
-    const lead = chapterbotSpeech.leadingPartHeading(chapterbotSpeech.headingWords(c.speech.after))
-    if (lead && !listed.has(lead.part)) atChapters.push({ i, n: partNumber(lead.part) })
+    const words = chapterbotSpeech.headingWords(c.speech.after)
+    const lead = chapterbotSpeech.leadingPartHeading(words)
+    if (!lead || listed.has(lead.part)) return
+    // a heading read after the part heading that is not this chapter's ("Part 1. 3. Millie." at "Chapter 1"): another
+    // chapter starts here
+    const next = chapterbotSpeech.heardHeading(words.slice(lead.end).map((x) => x.raw + x.sep).join(''))
+    if (next && next !== headings[i]) return
+    atChapters.push({ i, n: partNumber(lead.part) })
   })
   const increasing = atChapters.every((p, k) => k === 0 || p.n > atChapters[k - 1].n)
   if (increasing) {
@@ -890,7 +898,7 @@ function findPartStarts(chapters) {
 }
 
 /** 'part-read-as-chapter' needs at least this many parts heard as "Chapter N" */
-const PART_AS_CHAPTER_MIN_PARTS = 2
+const PART_AS_CHAPTER_MIN_PARTS = 3
 
 /**
  * Placeholder titles that differ from the spoken headings while the starts line up: a heading is heard right at most
@@ -976,6 +984,15 @@ function evaluatePolicy({ source, snap, extra = [] }) {
   // a part and a chapter that share one start (findPartStarts)
   const partStarts = findPartStarts(snap.chapters)
   const byPart = (c) => partStarts.has(c.index)
+  // a chapter heading heard behind a part heading (chapterbotSpeech.assessSpeech) where the list has that part as an
+  // entry of its own: the part's start is elsewhere, so this start sits on the part heading and is not confirmed by it
+  const listedParts = new Set(snap.chapters.map((c) => titleHeading(c.title)).filter((h) => h && /^Part \d+$/.test(h)))
+  const behindListedPart = (c) => {
+    const h = titleHeading(c.title)
+    if (!listedParts.size || !c.speech?.after || (h && /^Part \d+$/.test(h))) return false
+    const lead = chapterbotSpeech.leadingPartHeading(chapterbotSpeech.headingWords(c.speech.after))
+    return !!lead && listedParts.has(lead.part)
+  }
 
   // file labels: a heading heard at the start confirms it (chapterbotSpeech.assessLabelSpeech), unless its number breaks
   // the run the other labels' numbers follow
@@ -1000,7 +1017,7 @@ function evaluatePolicy({ source, snap, extra = [] }) {
       else {
         if (s.late) why.push('late')
         if (s.early) why.push('early')
-        if (!(s.heading === true || s.expected === false || (titlesDiffer && headingAtStart(c)) || titleFromSpeech(c) || byGap(c) || byPart(c) || byNumber(c))) why.push('heading-not-heard')
+        if (!((s.heading === true && !behindListedPart(c)) || s.expected === false || (titlesDiffer && headingAtStart(c)) || titleFromSpeech(c) || byGap(c) || byPart(c) || byNumber(c))) why.push('heading-not-heard')
       }
     }
     if (c.speech && c.speech.heard && c.speech.heading === false && !titlesDiffer && !titleFromSpeech(c) && !byGap(c) && !byPart(c) && !byNumber(c)) why.push('heard-other-heading')
