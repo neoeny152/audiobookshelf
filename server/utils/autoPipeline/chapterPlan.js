@@ -686,6 +686,8 @@ function retitleLabels(chapters, T) {
     else if (i > last && c.speech?.label && c.speech.expected === false) add(c, 'End Credits', 'back-matter')
   })
   return rows.length ? { offset: 0, kind: 'labels', rows } : null
+}
+
 /**
  * Back matter at the end of a placeholder list whose titles are not shifted: Audible's "Chapter 1" to "Chapter N" count
  * the closing credits (or an author's note) as the last chapters, so in The Girls in the Cabin "Chapter 65" opens with
@@ -890,6 +892,7 @@ function findPartStarts(chapters) {
 /** 'part-read-as-chapter' needs at least this many parts heard as "Chapter N" */
 const PART_AS_CHAPTER_MIN_PARTS = 2
 
+/**
  * Placeholder titles that differ from the spoken headings while the starts line up: a heading is heard right at most
  * starts, and at most of those it is not the title's own ("Chapter 5" heard at "Chapter 4", with no consistent shift for
  * retitleFromSpeech). Where the narrator reads the titles themselves ("Chapter 12" heard at "Chapter 12", Circe, The
