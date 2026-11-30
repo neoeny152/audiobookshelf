@@ -131,6 +131,27 @@ class SocketAuthority {
   }
 
   /**
+   * Emits collection event to clients that can access the collection library,
+   * with books filtered by the same user restrictions as Collection.getOldJsonExpanded(user).
+   * Users restricted from every book in a non-empty collection are skipped (GET hides the collection from them too).
+   *
+   * @param {string} evt
+   * @param {Object} collectionJsonExpanded unfiltered Collection toOldJSONExpanded()
+   */
+  collectionEmitter(evt, collectionJsonExpanded) {
+    const allBooks = collectionJsonExpanded.books || []
+    for (const socketId in this.clients) {
+      const user = this.clients[socketId].user
+      if (!user?.checkCanAccessLibrary(collectionJsonExpanded.libraryId)) continue
+
+      const books = allBooks.filter((li) => user.checkCanAccessLibraryItem(li))
+      if (!books.length && allBooks.length) continue
+
+      this.clients[socketId].socket.emit(evt, { ...collectionJsonExpanded, books })
+    }
+  }
+
+  /**
    * Closes the Socket.IO server and disconnect all clients
    *
    * @param {Function} callback

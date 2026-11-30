@@ -19,6 +19,20 @@ const RssFeedManager = require('../managers/RssFeedManager')
  * @typedef {RequestWithUser & RequestEntityObject} CollectionControllerRequest
  */
 
+/**
+ * Expanded collection JSON for an HTTP response, without books the requesting user is restricted from.
+ * Socket events are filtered per user by SocketAuthority.collectionEmitter.
+ *
+ * @param {import('../models/Collection')} collection
+ * @param {import('../models/User')} user
+ */
+async function getOldJsonExpandedForUser(collection, user) {
+  const jsonExpanded = await collection.getOldJsonExpanded(user)
+  if (jsonExpanded) return jsonExpanded
+  // User is restricted from every book in the collection
+  return { ...collection.toOldJSONExpanded(), books: [] }
+}
+
 class CollectionController {
   constructor() {}
 
@@ -96,9 +110,13 @@ class CollectionController {
       return res.status(500).send('Failed to create collection')
     }
 
-    const jsonExpanded = await newCollection.getOldJsonExpanded(req.user)
-    if (jsonExpanded) SocketAuthority.clientEmitter(req.user.id, 'collection_added', jsonExpanded)
-    res.json(jsonExpanded)
+    // Load books expanded
+    newCollection.books = await newCollection.getBooksExpandedWithLibraryItem()
+
+    // Note: The old collection model stores expanded libraryItems in the books property
+    const jsonExpanded = newCollection.toOldJSONExpanded()
+    SocketAuthority.collectionEmitter('collection_added', jsonExpanded)
+    res.json(await getOldJsonExpandedForUser(newCollection, req.user))
   }
 
   /**
@@ -192,11 +210,10 @@ class CollectionController {
       }
     }
 
-    const jsonExpanded = await req.collection.getOldJsonExpanded(req.user)
-    if (wasUpdated && jsonExpanded) {
-      SocketAuthority.clientEmitter(req.user.id, 'collection_updated', jsonExpanded)
+    if (wasUpdated) {
+      SocketAuthority.collectionEmitter('collection_updated', await req.collection.getOldJsonExpanded())
     }
-    res.json(jsonExpanded)
+    res.json(await getOldJsonExpandedForUser(req.collection, req.user))
   }
 
   /**
@@ -208,17 +225,14 @@ class CollectionController {
    * @param {Response} res
    */
   async delete(req, res) {
-    const jsonExpanded = await req.collection.getOldJsonExpanded(req.user)
+    const jsonExpanded = await req.collection.getOldJsonExpanded()
 
     // Close rss feed - remove from db and emit socket event
     await RssFeedManager.closeFeedForEntityId(req.collection.id)
 
-    if (jsonExpanded) {
-      SocketAuthority.clientEmitter(req.user.id, 'collection_removed', jsonExpanded)
-    }
-
     await req.collection.destroy()
 
+    SocketAuthority.collectionEmitter('collection_removed', jsonExpanded)
     res.sendStatus(200)
   }
 
@@ -258,9 +272,8 @@ class CollectionController {
       if (error.name !== 'SequelizeUniqueConstraintError') throw error
       return res.status(400).send('Book already in collection')
     }
-    const jsonExpanded = await req.collection.getOldJsonExpanded(req.user)
-    if (jsonExpanded) SocketAuthority.clientEmitter(req.user.id, 'collection_updated', jsonExpanded)
-    res.json(jsonExpanded)
+    SocketAuthority.collectionEmitter('collection_updated', await req.collection.getOldJsonExpanded())
+    res.json(await getOldJsonExpandedForUser(req.collection, req.user))
   }
 
   /**
@@ -285,7 +298,6 @@ class CollectionController {
       order: [['order', 'ASC']]
     })
 
-    let jsonExpanded = null
     const collectionBookToRemove = collectionBooks.find((cb) => cb.bookId === libraryItem.mediaId)
     if (collectionBookToRemove) {
       // Remove collection book record
@@ -303,12 +315,9 @@ class CollectionController {
         order++
       }
 
-      jsonExpanded = await req.collection.getOldJsonExpanded(req.user)
-      if (jsonExpanded) SocketAuthority.clientEmitter(req.user.id, 'collection_updated', jsonExpanded)
-    } else {
-      jsonExpanded = await req.collection.getOldJsonExpanded(req.user)
+      SocketAuthority.collectionEmitter('collection_updated', await req.collection.getOldJsonExpanded())
     }
-    res.json(jsonExpanded)
+    res.json(await getOldJsonExpandedForUser(req.collection, req.user))
   }
 
   /**
@@ -361,16 +370,12 @@ class CollectionController {
       }
     }
 
-    let jsonExpanded = null
     if (hasUpdated) {
       await Database.collectionBookModel.bulkCreate(collectionBooksToAdd, { ignoreDuplicates: true })
 
-      jsonExpanded = await req.collection.getOldJsonExpanded(req.user)
-      if (jsonExpanded) SocketAuthority.clientEmitter(req.user.id, 'collection_updated', jsonExpanded)
-    } else {
-      jsonExpanded = await req.collection.getOldJsonExpanded(req.user)
+      SocketAuthority.collectionEmitter('collection_updated', await req.collection.getOldJsonExpanded())
     }
-    res.json(jsonExpanded)
+    res.json(await getOldJsonExpandedForUser(req.collection, req.user))
   }
 
   /**
@@ -421,11 +426,10 @@ class CollectionController {
       order++
     }
 
-    let jsonExpanded = await req.collection.getOldJsonExpanded(req.user)
-    if (hasUpdated && jsonExpanded) {
-      SocketAuthority.clientEmitter(req.user.id, 'collection_updated', jsonExpanded)
+    if (hasUpdated) {
+      SocketAuthority.collectionEmitter('collection_updated', await req.collection.getOldJsonExpanded())
     }
-    res.json(jsonExpanded)
+    res.json(await getOldJsonExpandedForUser(req.collection, req.user))
   }
 
   /**
