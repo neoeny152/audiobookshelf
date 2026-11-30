@@ -985,7 +985,10 @@ function headingConfirmsStart(proposal, title, prevTitle = null) {
   if (!pause || pause.endClipped || !Number.isFinite(pause.start) || !Number.isFinite(pause.end)) return false
   if (s.predicted && !(Number.isFinite(s.heardAt) && s.heardAt >= pause.start - SLACK && s.heardAt <= pause.end + SLACK)) return false
   if (proposal.reason !== REASONS.INSIDE_PAUSE && moveOffExpected(proposal) > LOW_DELTA + EPS) return false
-  return chapterbotSpeech.headingOpensClip(title, s.before, s.after, prevTitle)
+  // a file-label list (chapterbotSpeech.speechAssessor): checked for the heading left in the label (listenedFor); a pure
+  // label names no heading of its own to confirm (any heading heard there counts for it)
+  if (s.label) return false
+  return chapterbotSpeech.headingOpensClip(s.listenedFor ?? title, s.before, s.after, prevTitle)
 }
 
 /**

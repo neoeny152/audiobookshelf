@@ -157,6 +157,20 @@ describe('file labels', () => {
       expect(assessLabelSpeech('', 'You have been listening to The Housemaid, written by Freida McFadden.')).to.include({ heading: false, expected: false })
     })
 
+    it("the book's closing words at a pure label in the list's closing run are back matter, only there", () => {
+      const credits = 'This has been The Housemaid, written by Freida McFadden, narrated by Lauryn Allman.'
+      expect(assessLabelSpeech('she smiled.', credits, { atEnd: true })).to.include({ heading: false, heard: null, expected: false })
+      expect(assessLabelSpeech('she smiled.', credits)).to.include({ expected: true })
+      expect(assessLabelSpeech('she smiled.', 'The end.', { atEnd: true })).to.include({ expected: false })
+      // the assessor passes the closing run on, to labels and to headings left in a label alike
+      const titles = []
+      for (let i = 0; i < 12; i++) titles[i] = `The Housemaid - ${String(i + 1).padStart(2, '0')}`
+      const a = speechAssessor(titles, { bookTitle: 'The Housemaid' })
+      expect(a.head(11)).to.equal(null)
+      expect(a.assess(11, 'she smiled.', credits, { atEnd: speech.atListEnd(titles, 11) })).to.include({ expected: false, label: true })
+      expect(a.assess(10, 'she smiled.', credits, { atEnd: speech.atListEnd(titles, 10) })).to.include({ expected: true })
+    })
+
     it('a label list listens for the heading left in the title, other lists title by title', () => {
       const a = speechAssessor(boyfriend, { bookTitle: 'The Boyfriend' })
       expect(a.head(3)).to.equal('Chapter 2')

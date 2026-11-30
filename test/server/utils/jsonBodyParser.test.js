@@ -55,7 +55,7 @@ describe('JSON body limits (#4755)', () => {
     sinon.stub(MeController, 'batchUpdateMediaProgress').callsFake(respond)
 
     // Real ApiRouter route definitions, mounted the way Server.js mounts them
-    const apiRouter = new ApiRouter({ auth: { authRateLimiter: (req, res, next) => next() }, apiCacheManager: { middleware: (req, res, next) => next() } })
+    const apiRouter = new ApiRouter({ auth: { authRateLimiter: (req, res, next) => next(), passwordChangeRateLimiter: (req, res, next) => next() }, apiCacheManager: { middleware: (req, res, next) => next() } })
     const fakeAuth = (req, res, next) => {
       if (req.headers.authorization !== 'Bearer ok') return res.sendStatus(401)
       req.user = { id: 'u1' }

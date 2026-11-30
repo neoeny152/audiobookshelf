@@ -123,6 +123,14 @@ describe('heading heard at the start confirms it (headingOpensClip, headingConfi
       expect(chapterSnap.headingConfirmsStart(inside({ speech: null }), 'Chapter 1')).to.equal(false)
     })
 
+    it('a file-label list: the heading left in the label (listenedFor), never a pure label', () => {
+      const labelled = { ...chapterbotSpeech.assessSpeech('Chapter 2', '.', 'Chapter 2. The rain came down'), listenedFor: 'Chapter 2' }
+      expect(chapterSnap.headingConfirmsStart(inside({ speech: labelled }), '4 Chapter 2')).to.equal(true)
+      const pure = chapterbotSpeech.assessLabelSpeech('.', 'Chapter 2. The rain came down')
+      expect(pure.heading).to.equal(true)
+      expect(chapterSnap.headingConfirmsStart(inside({ speech: pure }), 'Chapter 2')).to.equal(false)
+    })
+
     it('not where the heading does not open the clip', () => {
       expect(chapterSnap.headingConfirmsStart(inside({ speech: speech('the files of', 'Mark Watney. Chapter 1 Savannah') }), 'Chapter 1')).to.equal(false)
     })
