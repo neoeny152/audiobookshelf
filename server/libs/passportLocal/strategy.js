@@ -89,7 +89,7 @@ Strategy.prototype.authenticate = function (req, options) {
     password = lookup(req.query, this._passwordField);
   }
 
-  if (username === null || password === null) {
+  if (typeof username !== 'string' || typeof password !== 'string') {
     return this.fail({ message: options.badRequestMessage || 'Missing credentials' }, 400);
   }
 

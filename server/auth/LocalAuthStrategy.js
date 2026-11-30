@@ -21,7 +21,12 @@ class LocalAuthStrategy {
    */
   getStrategy() {
     if (!this.strategy) {
-      this.strategy = new LocalStrategy({ passReqToCallback: true }, this.verifyCredentials.bind(this))
+      this.strategy = new LocalStrategy({ passReqToCallback: true }, (req, username, password, done) => {
+        this.verifyCredentials(req, username, password, done).catch((error) => {
+          Logger.error('[LocalAuth] Error verifying credentials', error)
+          done(error)
+        })
+      })
     }
     return this.strategy
   }
