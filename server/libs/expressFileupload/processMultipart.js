@@ -24,7 +24,7 @@ const waitFlushProperty = Symbol('wait flush property symbol');
  * @param  {Function} next    Express next method
  * @return {void}
  */
-module.exports = (options, req, res, next) => {
+module.exports = (options, req, res, _next) => {
   req.files = null;
   const pendingCleanups = [];
   const runPendingCleanups = () => {
@@ -37,7 +37,32 @@ module.exports = (options, req, res, next) => {
       }
     }
   };
-  res.once('close', runPendingCleanups);
+
+  // Call next at most once, and never after a response was already sent (e.g. 413 on size
+  // limit, after which busboy/file streams still emit error/finish events).
+  let nextCalled = false;
+  const next = (err) => {
+    if (nextCalled || res.headersSent) return;
+    nextCalled = true;
+    _next(err);
+  };
+
+  // Delete temp files that are still on disk once the request is over (handler did not move
+  // them: auth/validation failure, size limit, aborted upload). Moved files no longer exist.
+  // 'close' also fires when the client/proxy disconnects while the route handler is still
+  // moving files; in that case wait until the handler ends the response so an in-progress
+  // move is not pulled out from under it (crash leftovers are removed by the startup sweep).
+  res.once('close', () => {
+    // Parsing never completed (abort, size limit, error) or the handler already responded
+    if (!nextCalled || res.writableEnded) return runPendingCleanups();
+    const origEnd = res.end;
+    res.end = function (...args) {
+      res.end = origEnd;
+      const result = origEnd.apply(this, args);
+      runPendingCleanups();
+      return result;
+    };
+  });
 
   // Build busboy options and init busboy instance.
   const busboyOptions = buildOptions(options, { headers: req.headers });

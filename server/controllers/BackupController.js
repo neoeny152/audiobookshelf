@@ -68,7 +68,7 @@ class BackupController {
    * @param {Response} res
    */
   upload(req, res) {
-    if (!req.files.file) {
+    if (!req.files?.file) {
       Logger.error('[BackupController] Upload backup invalid')
       return res.sendStatus(500)
     }

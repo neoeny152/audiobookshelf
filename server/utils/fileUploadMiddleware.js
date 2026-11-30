@@ -3,6 +3,52 @@ const fs = require('../libs/fsExtra')
 const fileUpload = require('../libs/expressFileupload')
 const Logger = require('../Logger')
 
+/** Default per-file upload size limit (10 GiB). Override with env MAX_UPLOAD_FILE_SIZE (bytes, "0" = unlimited) */
+const DEFAULT_MAX_UPLOAD_FILE_SIZE = 10 * 1024 * 1024 * 1024
+module.exports.DEFAULT_MAX_UPLOAD_FILE_SIZE = DEFAULT_MAX_UPLOAD_FILE_SIZE
+
+/**
+ * @param {string} [value] defaults to process.env.MAX_UPLOAD_FILE_SIZE
+ * @returns {number} bytes, Infinity when unlimited
+ */
+function getMaxUploadFileSize(value = process.env.MAX_UPLOAD_FILE_SIZE) {
+  if (value === undefined || value === null || String(value).trim() === '') return DEFAULT_MAX_UPLOAD_FILE_SIZE
+  const parsed = Number(String(value).trim())
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    Logger.warn(`[FileUpload] Invalid MAX_UPLOAD_FILE_SIZE "${value}", using default ${DEFAULT_MAX_UPLOAD_FILE_SIZE}`)
+    return DEFAULT_MAX_UPLOAD_FILE_SIZE
+  }
+  if (parsed === 0) return Infinity
+  return Math.floor(parsed)
+}
+module.exports.getMaxUploadFileSize = getMaxUploadFileSize
+
+/**
+ * Build a multipart parser. Uploads over the per-file size limit are aborted with 413.
+ *
+ * @param {Object} [opts]
+ * @param {string} [opts.tempFileDir] defaults to metadata/tmp, read per request
+ * @param {number} [opts.maxFileSize] bytes (Infinity = unlimited), defaults to MAX_UPLOAD_FILE_SIZE
+ */
+function createFileUploadParser(opts = {}) {
+  return (req, res, next) => {
+    const maxFileSize = opts.maxFileSize ?? getMaxUploadFileSize()
+    const options = {
+      defCharset: 'utf8',
+      defParamCharset: 'utf8',
+      useTempFiles: true,
+      tempFileDir: opts.tempFileDir || Path.join(global.MetadataPath, 'tmp'),
+      abortOnLimit: true,
+      responseOnLimit: 'File too large'
+    }
+    if (Number.isFinite(maxFileSize)) {
+      options.limits = { fileSize: maxFileSize }
+    }
+    fileUpload(options)(req, res, next)
+  }
+}
+module.exports.createFileUploadParser = createFileUploadParser
+
 /**
  * Multipart parser for the three routes that read req.files.
  * Reads MetadataPath per request so route registration does not depend on it.
@@ -11,13 +57,9 @@ const Logger = require('../Logger')
  * @param {import('express').Response} res
  * @param {import('express').NextFunction} next
  */
+const defaultFileUploadParser = createFileUploadParser()
 function fileUploadParser(req, res, next) {
-  fileUpload({
-    defCharset: 'utf8',
-    defParamCharset: 'utf8',
-    useTempFiles: true,
-    tempFileDir: Path.join(global.MetadataPath, 'tmp')
-  })(req, res, next)
+  defaultFileUploadParser(req, res, next)
 }
 module.exports.fileUploadParser = fileUploadParser
 
