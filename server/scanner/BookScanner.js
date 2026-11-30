@@ -293,11 +293,25 @@ class BookScanner {
               libraryScan.addLog(LogLevel.DEBUG, `Updating book "${bookMetadata.title}" added series "${seriesObj.name}"${seriesObj.sequence ? ` with sequence "${seriesObj.sequence}"` : ''}`)
               seriesUpdated = true
             } else {
-              const newSeries = await Database.seriesModel.create({
-                name: seriesObj.name,
-                nameIgnorePrefix: getTitleIgnorePrefix(seriesObj.name),
-                libraryId: libraryItemData.libraryId
-              })
+              let newSeries
+              try {
+                newSeries = await Database.seriesModel.create({
+                  name: seriesObj.name,
+                  nameIgnorePrefix: getTitleIgnorePrefix(seriesObj.name),
+                  libraryId: libraryItemData.libraryId
+                })
+              } catch (error) {
+                // Created by a concurrent scan or match since the lookup above (upstream #5714)
+                if (error.name !== 'SequelizeUniqueConstraintError') throw error
+                newSeries = await Database.seriesModel.findOne({ where: { name: seriesObj.name, libraryId: libraryItemData.libraryId } })
+                if (!newSeries) throw error
+                if (seriesIdsOnBook.has(newSeries.id)) continue
+                seriesIdsOnBook.add(newSeries.id)
+                await Database.bookSeriesModel.findOrCreateLink(media.id, newSeries.id, seriesObj.sequence)
+                libraryScan.addLog(LogLevel.DEBUG, `Updating book "${bookMetadata.title}" added series "${seriesObj.name}"${seriesObj.sequence ? ` with sequence "${seriesObj.sequence}"` : ''}`)
+                seriesUpdated = true
+                continue
+              }
               await media.addSeries(newSeries, { through: { sequence: seriesObj.sequence } })
               seriesIdsOnBook.add(newSeries.id)
               Database.addSeriesToFilterData(libraryItemData.libraryId, newSeries.name, newSeries.id)
@@ -755,6 +769,9 @@ class BookScanner {
     if (typeof bookMetadata.description === 'string' && bookMetadata.description) {
       bookMetadata.description = htmlSanitizer.sanitize(bookMetadata.description)
     }
+
+    // One dedupe after every metadata source. A repeated name inserts the same bookAuthor twice and aborts the scan.
+    bookMetadata.authors = parseNameString.dedupeNames(bookMetadata.authors)
 
     return bookMetadata
   }

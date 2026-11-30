@@ -382,7 +382,9 @@ class Scanner {
               SocketAuthority.emitter('series_added', seriesItem.toOldJSON())
             } catch (error) {
               // A concurrent match created the same series (unique name per library)
-              seriesItem = await Database.seriesModel.getByNameAndLibrary(seriesMatchItem.series, libraryItem.libraryId)
+              if (error.name !== 'SequelizeUniqueConstraintError') throw error
+              // The unique index is on the exact name, which the case-insensitive lookup can miss
+              seriesItem = (await Database.seriesModel.getByNameAndLibrary(seriesMatchItem.series, libraryItem.libraryId)) || (await Database.seriesModel.findOne({ where: { name: seriesMatchItem.series, libraryId: libraryItem.libraryId } }))
               if (!seriesItem) throw error
             }
           }

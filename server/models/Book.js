@@ -527,6 +527,7 @@ class Book extends Model {
    */
   async updateAuthorsFromRequest(authors, libraryId) {
     if (!Array.isArray(authors)) return null
+    authors = parseNameString.dedupeNames(authors)
 
     if (!this.authors) {
       throw new Error(`[Book] Cannot update authors because authors are not loaded for book ${this.id}`)
@@ -571,8 +572,14 @@ class Book extends Model {
     const authorsAdded = []
     for (const authorName of newAuthorNames) {
       const { author, created } = await authorModel.findOrCreateByNameAndLibrary(authorName, libraryId)
+      // findOrCreate matches case-insensitively, so a second spelling can resolve to an author just linked
       if (this.authors.some((au) => au.id === author.id)) continue
-      await bookAuthorModel.findOrCreateLink(this.id, author.id)
+      const { created: linkCreated } = await bookAuthorModel.findOrCreateLink(this.id, author.id)
+      if (!linkCreated) {
+        // Already linked in the database (stale in-memory authors, or a concurrent edit): nothing added
+        this.authors.push(author)
+        continue
+      }
       if (created) {
         SocketAuthority.emitter('author_added', author.toOldJSON())
       } else {
@@ -647,11 +654,18 @@ class Book extends Model {
         const series = await seriesModel.findOrCreateByNameAndLibrary(seriesObj.name, libraryId)
         if (this.series.some((se) => se.id === series.id)) continue
         const { bookSeries, created } = await bookSeriesModel.findOrCreateLink(this.id, series.id, seriesObjSequence)
-        if (!created && bookSeries.sequence !== seriesObjSequence) {
-          bookSeries.sequence = seriesObjSequence
-          await bookSeries.save()
-        }
         series.bookSeries = bookSeries
+        if (!created) {
+          // Already linked in the database (stale in-memory series, or a concurrent edit): not added
+          if (bookSeries.sequence !== seriesObjSequence) {
+            bookSeries.sequence = seriesObjSequence
+            await bookSeries.save()
+            hasUpdates = true
+            Logger.debug(`[Book] "${this.title}" Updated series "${series.name}" sequence ${seriesObjSequence}`)
+          }
+          this.series.push(series)
+          continue
+        }
         this.series.push(series)
         seriesAdded.push(series)
         hasUpdates = true
